@@ -2,9 +2,13 @@
 /original
 /analysis
 /output
-/build*
+/build
+/build_web
+/build_android
 /recompiler/out*
-/recompiler/build*
+/recompiler/build
+/build_web
+/build_android
 /recompiler/work
 __pycache__/
 .venv*/
