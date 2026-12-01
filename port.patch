@@ -1,0 +1,2542 @@
+diff --git a/host/com.c b/host/com.c
+index 423a22b..f151227 100644
+--- a/host/com.c
++++ b/host/com.c
+@@ -18,6 +18,11 @@ static void com_dispatch(CPU *c) {
+     ComInterface *it = slot < MAX_SLOTS ? g_slots[slot].it : NULL;
+     if (!it) guest_trap(c, g_import_target, "COM dispatch through an unknown slot");
+     const ComMethod *m = &it->methods[g_slots[slot].idx];
++    if (!m->name) {
++        char message[96];
++        snprintf(message, sizeof message, "%s method %d is not implemented", it->name, g_slots[slot].idx);
++        guest_trap(c, g_import_target, message);
++    }
+     if (g_log_d3d >= 2)
+         fprintf(stderr, "[com] %s::%s(this=%08x, %08x %08x %08x %08x)\n", it->name, m->name, ARG(0), ARG(1),
+                 ARG(2), ARG(3), ARG(4));
+@@ -36,7 +41,8 @@ static uint32_t build_vtable(ComInterface *it) {
+     uint32_t vt = heap_alloc(4u * (uint32_t)it->count, 1);
+     for (int i = 0; i < it->count; i++) {
+         char name[128];
+-        snprintf(name, sizeof name, "%s::%s", it->name, it->methods[i].name);
++        if (it->methods[i].name) snprintf(name, sizeof name, "%s::%s", it->name, it->methods[i].name);
++        else snprintf(name, sizeof name, "%s::slot%d", it->name, i);
+         uint32_t magic = add_dynamic_import(name, com_dispatch);
+         uint32_t slot = (magic - IMPORT_BASE) / 16;
+         g_slots[slot].it = it;
+diff --git a/host/d3d8.c b/host/d3d8.c
+index 7f6cc76..c596885 100644
+--- a/host/d3d8.c
++++ b/host/d3d8.c
+@@ -59,6 +59,10 @@ static ComInterface IDirect3D8_i, IDirect3DDevice8_i, IDirect3DTexture8_i, IDire
+     IDirect3DSurface8_i, IDirect3DVertexBuffer8_i, IDirect3DIndexBuffer8_i, IDirect3DSwapChain8_i,
+     IDirect3DVolumeTexture8_i;
+ 
++#ifdef RC_BRIAN_LARA
++static ComInterface d3d9_surface, d3d9_texture, d3d9_cube;
++static int g_d3d9_device;
++#endif
+ static uint32_t g_d3d_object;
+ static uint32_t g_device_object;  /* the most recently created device: what resources report as their device */
+ Device *g_device;                 /* ...and its state */
+@@ -181,7 +185,7 @@ void settings_apply_to_game(uint32_t pp, const uint32_t regs[4]);   /* settings.
+ void settings_poll(uint32_t frame);
+ #endif
+ void widescreen_frame(void);   /* widescreen.c */
+-W(d3d_CreateDevice) {
++static void create_device(CPU *c, int d3d9) {
+     uint32_t pp = ARG(5), out = ARG(6);
+ #ifndef __EMSCRIPTEN__
+     {   /* before anything reads the parameters; the caller's callee-saved registers lead to the game's settings */
+@@ -193,15 +197,19 @@ W(d3d_CreateDevice) {
+     d->width = R32(pp) ? R32(pp) : (uint32_t)g_screen_w;
+     d->height = R32(pp + 4) ? R32(pp + 4) : (uint32_t)g_screen_h;
+     d->backbuffer_format = R32(pp + 8) ? R32(pp + 8) : FMT_X8R8G8B8;
+-    d->windowed = R32(pp + 28);
+-    d->depth_format = R32(pp + 32) ? R32(pp + 36) : 0;
+-    d->hwnd = R32(pp + 24) ? R32(pp + 24) : ARG(3);
++    uint32_t window_offset = d3d9 ? 28u : 24u;
++    d->windowed = R32(pp + window_offset + 4);
++    d->depth_format = R32(pp + window_offset + 8) ? R32(pp + window_offset + 12) : 0;
++    d->hwnd = R32(pp + window_offset) ? R32(pp + window_offset) : ARG(3);
+     d->msaa = msaa_samples(R32(pp + 16));
+     d->d3d = THIS;
+     fprintf(stderr, "[d3d] CreateDevice: %ux%u fmt %u, %s, backbuffers %u, multisample %u, swap %u, depth %u, "
+             "behavior %x, flags %x (params at %08x)\n", d->width, d->height, d->backbuffer_format, d->windowed ? "windowed" : "fullscreen",
+             R32(pp + 12), R32(pp + 16), R32(pp + 20), d->depth_format, ARG(4), R32(pp + 40), pp);
+     if (R32(pp) == 0) { W32(pp, d->width); W32(pp + 4, d->height); }
++#ifdef RC_BRIAN_LARA
++    g_d3d9_device = d3d9;
++#endif
+     d->backbuffer = new_surface(d->backbuffer_format, d->width, d->height, 1, 0, 0);
+     if (d->depth_format) d->depth = new_surface(d->depth_format, d->width, d->height, 0, 1, 0);
+     d->st.render_target = d->backbuffer;
+@@ -245,12 +253,20 @@ W(d3d_CreateDevice) {
+         for (int k = 0; k < 4; k++) d->st.transform[i][k * 5] = 1.f;
+     d->st.viewport.w = d->width; d->st.viewport.h = d->height; d->st.viewport.maxz = 1.f;
+     if (g_render->init) g_render->init(d);
+-    g_device_object = com_new(&IDirect3DDevice8_i, RT_DEVICE, d);
++#ifdef RC_BRIAN_LARA
++    extern ComInterface brian_d3d9_device;
++    ComInterface *iface = d3d9 ? &brian_d3d9_device : &IDirect3DDevice8_i;
++#else
++    ComInterface *iface = &IDirect3DDevice8_i;
++#endif
++    g_device_object = com_new(iface, RT_DEVICE, d);
+     g_device = d;
+     W32(out, g_device_object);
+     RET(7, S_OK);
+ }
+ 
++W(d3d_CreateDevice) { create_device(c, 0); }
++
+ static const ComMethod d3d_methods[] = {
+     { "QueryInterface", 2, com_QueryInterface }, { "AddRef", 0, com_AddRef }, { "Release", 0, com_Release },
+     { "RegisterSoftwareDevice", 1, d3d_RegisterSoftwareDevice }, { "GetAdapterCount", 0, d3d_GetAdapterCount },
+@@ -269,6 +285,71 @@ void w_Direct3DCreate8(CPU *c) {
+     RET(1, g_d3d_object);
+ }
+ 
++#ifdef RC_BRIAN_LARA
++/* D3D9 adapter discovery shares the host's mode list, but has its own ABI. */
++W(d3d9_GetAdapterIdentifier) {
++    if (ARG(1) != 0 || !ARG(3)) RET(4, D3DERR_INVALIDCALL);
++    uint32_t p = ARG(3);
++    memset(HP(p), 0, 1100);
++    strcpy((char *)HP(p), "WebGPU");
++    strcpy((char *)HP(p + 512), "Browser graphics adapter");
++    strcpy((char *)HP(p + 1024), "\\.\\DISPLAY1");
++    RET(4, S_OK);
++}
++W(d3d9_GetAdapterModeCount) {
++    RET(3, ARG(1) == 0 && mode_format_ok(ARG(2)) ? NMODES : 0);
++}
++W(d3d9_EnumAdapterModes) {
++    uint32_t i = ARG(3), p = ARG(4);
++    if (ARG(1) || !mode_format_ok(ARG(2)) || i >= NMODES || !p) RET(5, D3DERR_INVALIDCALL);
++    W32(p, g_modes[i].w); W32(p + 4, g_modes[i].h);
++    W32(p + 8, (uint32_t)refresh_hz()); W32(p + 12, ARG(2));
++    RET(5, S_OK);
++}
++static void fill_caps9(uint32_t p) {
++    memset(HP(p), 0, 304);
++    fill_caps(p);
++    W32(p + 32, R32(p + 32) & ~0x1000u); /* D3DPMISCCAPS_NULLREFERENCE */
++}
++W(d3d9_GetDeviceCaps) {
++    uint32_t p = ARG(3);
++    if (ARG(1) || !p) RET(4, D3DERR_INVALIDCALL);
++    fill_caps9(p);
++    RET(4, S_OK);
++}
++W(d3d9_CheckDeviceMultiSampleType) {
++    if (ARG(6)) W32(ARG(6), 1);
++    RET(7, ARG(5) == 0 ? S_OK : D3DERR_NOTAVAILABLE);
++}
++W(d3d9_CheckDeviceFormatConversion) {
++    RET(5, ARG(3) == ARG(4) ? S_OK : D3DERR_NOTAVAILABLE);
++}
++W(d3d9_CreateDevice) {
++    if (ARG(1) || !ARG(5) || !ARG(6)) RET(7, D3DERR_INVALIDCALL);
++    create_device(c, 1);
++}
++static const ComMethod d3d9_methods[] = {
++    { "QueryInterface", 2, com_QueryInterface }, { "AddRef", 0, com_AddRef }, { "Release", 0, com_Release },
++    { "RegisterSoftwareDevice", 1, d3d_RegisterSoftwareDevice }, { "GetAdapterCount", 0, d3d_GetAdapterCount },
++    { "GetAdapterIdentifier", 3, d3d9_GetAdapterIdentifier }, { "GetAdapterModeCount", 2, d3d9_GetAdapterModeCount },
++    { "EnumAdapterModes", 4, d3d9_EnumAdapterModes }, { "GetAdapterDisplayMode", 2, d3d_GetAdapterDisplayMode },
++    { "CheckDeviceType", 5, d3d_CheckDeviceType }, { "CheckDeviceFormat", 6, d3d_CheckDeviceFormat },
++    { "CheckDeviceMultiSampleType", 6, d3d9_CheckDeviceMultiSampleType },
++    { "CheckDepthStencilMatch", 5, d3d_CheckDepthStencilMatch },
++    { "CheckDeviceFormatConversion", 4, d3d9_CheckDeviceFormatConversion },
++    { "GetDeviceCaps", 3, d3d9_GetDeviceCaps }, { "GetAdapterMonitor", 1, d3d_GetAdapterMonitor },
++    { "CreateDevice", 6, d3d9_CreateDevice },
++};
++static ComInterface d3d9_interface = {
++    "IDirect3D9", d3d9_methods, sizeof d3d9_methods / sizeof d3d9_methods[0], 0
++};
++
++void w_Direct3DCreate9(CPU *c) {
++    fprintf(stderr, "[d3d9] Direct3DCreate9(%u)\n", ARG(0));
++    RET(1, com_new(&d3d9_interface, RT_D3D, NULL));
++}
++#endif
++
+ /* ------------------------------------------------------------------ resources */
+ 
+ static Device *dev(CPU *c) { return com_data(THIS); }
+@@ -285,6 +366,9 @@ static uint32_t new_surface(uint32_t fmt, uint32_t w, uint32_t h, int rt, int de
+     s->pitch = level_pitch(fmt, w);
+     s->is_rt = rt; s->is_depth = depth;
+     if (with_mem || rt || depth) s->mem = heap_alloc(s->pitch * level_rows(fmt, h) + 16, 1);
++#ifdef RC_BRIAN_LARA
++    if (g_d3d9_device) return com_new(&d3d9_surface, RT_SURFACE, s);
++#endif
+     return com_new(&IDirect3DSurface8_i, RT_SURFACE, s);
+ }
+ 
+@@ -306,7 +390,11 @@ static uint32_t create_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t
+         t->size[l] = t->pitch[l] * level_rows(fmt, lh);
+         for (uint32_t f = 0; f < t->faces; f++) t->mem[f][l] = heap_alloc(t->size[l] + 16, 1);
+     }
+-    uint32_t g = com_new(cube ? &IDirect3DCubeTexture8_i : &IDirect3DTexture8_i, t->type, t);
++    ComInterface *iface = cube ? &IDirect3DCubeTexture8_i : &IDirect3DTexture8_i;
++#ifdef RC_BRIAN_LARA
++    if (g_d3d9_device) iface = cube ? &d3d9_cube : &d3d9_texture;
++#endif
++    uint32_t g = com_new(iface, t->type, t);
+     if (g_log_d3d) fprintf(stderr, "[d3d] Create%sTexture %ux%u levels %u fmt %x usage %x pool %u -> %08x\n",
+                            cube ? "Cube" : "", w, h, t->levels, fmt, usage, pool, g);
+     return g;
+@@ -501,6 +589,55 @@ static void touch_container(Surface *s) {
+ }
+ static int is_gpu_surface(Device *d, Surface *s) { return s && (s->is_rt || com_data(d->backbuffer) == s); }
+ 
++#ifdef RC_BRIAN_LARA
++void w_D3DXLoadSurfaceFromSurface(CPU *c) {
++    ComObj *dst_obj = com_get(ARG(0)), *src_obj = com_get(ARG(3));
++    if (!dst_obj || !src_obj || dst_obj->type != RT_SURFACE || src_obj->type != RT_SURFACE ||
++        ARG(1) || ARG(2) || ARG(4) || ARG(5))
++        RET(8, D3DERR_INVALIDCALL);
++    Surface *dst = com_data(ARG(0)), *src = com_data(ARG(3));
++    if (!src || !dst || src->is_depth || dst->is_depth ||
++        src->width != dst->width || src->height != dst->height)
++        RET(8, D3DERR_INVALIDCALL);
++
++    if (g_device && is_gpu_surface(g_device, src) && g_render->readback)
++        g_render->readback(g_device, src);
++    if (!src->mem) RET(8, D3DERR_INVALIDCALL);
++    if (!dst->mem)
++        dst->mem = heap_alloc(dst->pitch * level_rows(dst->format, dst->height) + 16, 1);
++    uint32_t key = ARG(7);
++    if (src->format == dst->format && !key) {
++        uint32_t row_bytes = level_pitch(src->format, src->width);
++        for (uint32_t y = 0; y < level_rows(src->format, src->height); ++y)
++            memmove(HP(dst->mem + y * dst->pitch), HP(src->mem + y * src->pitch), row_bytes);
++    } else if (dst->format == FMT_A8R8G8B8 || dst->format == FMT_X8R8G8B8) {
++        uint8_t *rgba = malloc((size_t)src->width * src->height * 4);
++        if (!rgba) RET(8, 0x8007000eu);
++        if (!texture_to_rgba8(src->format, HP(src->mem), src->pitch, src->width, src->height, rgba, NULL)) {
++            free(rgba);
++            RET(8, D3DERR_INVALIDCALL);
++        }
++        for (uint32_t y = 0; y < dst->height; ++y) {
++            uint8_t *out = HP(dst->mem + y * dst->pitch);
++            const uint8_t *pixel = rgba + (size_t)y * dst->width * 4;
++            for (uint32_t x = 0; x < dst->width; ++x, pixel += 4, out += 4) {
++                uint32_t argb = ((uint32_t)pixel[3] << 24) | ((uint32_t)pixel[0] << 16) |
++                    ((uint32_t)pixel[1] << 8) | pixel[2];
++                if (key && argb == key) argb = 0;
++                if (dst->format == FMT_X8R8G8B8) argb |= 0xff000000u;
++                memcpy(out, &argb, sizeof argb);
++            }
++        }
++        free(rgba);
++    } else {
++        RET(8, D3DERR_INVALIDCALL);
++    }
++    touch_container(dst);
++    if (dst->is_rt && g_device && g_render->upload_surface) g_render->upload_surface(g_device, dst);
++    RET(8, S_OK);
++}
++#endif
++
+ W(dev_CopyRects) {
+     Device *dv = dev(c);
+     Surface *src = com_data(ARG(1)), *dst = com_data(ARG(4));
+@@ -691,9 +828,12 @@ Shader *shader_get(uint32_t h) {
+ static uint32_t copy_tokens(uint32_t p, uint32_t end_token, uint32_t **out) {
+     if (!p) { *out = NULL; return 0; }
+     uint32_t n = 0;
+-    while (R32(p + 4 * n) != end_token && n < 65536) n++;
++    *out = NULL;
++    while (n < 65536 && R32(p + 4 * n) != end_token) n++;
++    if (n == 65536) return 0;
+     n++;
+     *out = malloc(4 * n);
++    if (!*out) return 0;
+     memcpy(*out, HP(p), 4 * n);
+     return n;
+ }
+@@ -829,6 +969,523 @@ static const ComMethod dev_methods[] = {
+ };
+ static ComInterface IDirect3DDevice8_i = { "IDirect3DDevice8", dev_methods, 97, 0 };
+ 
++#ifdef RC_BRIAN_LARA
++W(dev9_GetDeviceCaps) {
++    if (!ARG(1)) RET(2, D3DERR_INVALIDCALL);
++    fill_caps9(ARG(1));
++    RET(2, S_OK);
++}
++W(dev9_GetDisplayMode) {
++    Device *d = dev(c);
++    if (ARG(1) || !ARG(2)) RET(3, D3DERR_INVALIDCALL);
++    W32(ARG(2), d->width); W32(ARG(2) + 4, d->height);
++    W32(ARG(2) + 8, (uint32_t)refresh_hz()); W32(ARG(2) + 12, d->backbuffer_format);
++    RET(3, S_OK);
++}
++W(dev9_GetBackBuffer) {
++    if (ARG(1) || ARG(2) || ARG(3) || !ARG(4)) RET(5, D3DERR_INVALIDCALL);
++    uint32_t buffer = dev(c)->backbuffer;
++    ComObj *object = com_get(buffer);
++    if (object) object->refs++;
++    W32(ARG(4), buffer);
++    RET(5, S_OK);
++}
++W(dev9_CreateTexture) {
++    if (!ARG(7) || ARG(8)) RET(9, D3DERR_INVALIDCALL);
++    W32(ARG(7), create_texture(ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), ARG(6), 0));
++    RET(9, S_OK);
++}
++W(dev9_CreateCubeTexture) {
++    if (!ARG(6) || ARG(7)) RET(8, D3DERR_INVALIDCALL);
++    W32(ARG(6), create_texture(ARG(1), ARG(1), ARG(2), ARG(3), ARG(4), ARG(5), 1));
++    RET(8, S_OK);
++}
++W(dev9_CreateVertexBuffer) {
++    if (!ARG(5) || ARG(6)) RET(7, D3DERR_INVALIDCALL);
++    W32(ARG(5), create_buffer(0, ARG(1), ARG(2), ARG(3), ARG(4)));
++    RET(7, S_OK);
++}
++W(dev9_CreateIndexBuffer) {
++    if (!ARG(5) || ARG(6)) RET(7, D3DERR_INVALIDCALL);
++    W32(ARG(5), create_buffer(1, ARG(1), ARG(2), ARG(3), ARG(4)));
++    RET(7, S_OK);
++}
++W(dev9_SetFVF) {
++    Device *d = dev(c);
++    d->d3d9_fvf = ARG(1);
++    com_release(d->d3d9_decl);
++    d->d3d9_decl = 0;
++    if (!d->d3d9_vertex_shader) d->st.vs = d->d3d9_fvf;
++    RET(2, S_OK);
++}
++W(dev9_GetFVF) { W32(ARG(1), dev(c)->d3d9_fvf); RET(2, S_OK); }
++W(dev9_SetStreamSource) {
++    uint32_t stream = ARG(1);
++    if (stream >= 16 || ARG(3)) RET(5, D3DERR_INVALIDCALL);
++    dev(c)->st.stream_vb[stream] = ARG(2);
++    dev(c)->st.stream_stride[stream] = ARG(4);
++    RET(5, S_OK);
++}
++W(dev9_SetIndices) { dev(c)->st.ib = ARG(1); RET(2, S_OK); }
++W(dev9_GetIndices) { out_addref(ARG(1), dev(c)->st.ib); RET(2, S_OK); }
++W(dev9_DrawIndexedPrimitive) {
++    Device *d = dev(c);
++    Buffer *ib = com_data(d->st.ib);
++    if (!ib) RET(7, D3DERR_INVALIDCALL);
++    d->st.base_vertex = ARG(2);
++    d->draws_this_frame++;
++    if (g_render->draw)
++        g_render->draw(d, ARG(1), ARG(6), ARG(3), ARG(4), NULL, 0, HP(ib->mem),
++                       ib->fvf_or_format == FMT_INDEX32, ARG(5));
++    RET(7, S_OK);
++}
++W(dev9_CreateRenderTarget) {
++    if (!ARG(7) || ARG(8)) RET(9, D3DERR_INVALIDCALL);
++    W32(ARG(7), new_surface(ARG(3), ARG(1), ARG(2), 1, 0, ARG(6) != 0));
++    RET(9, S_OK);
++}
++W(dev9_CreateDepthStencilSurface) {
++    if (!ARG(7) || ARG(8)) RET(9, D3DERR_INVALIDCALL);
++    W32(ARG(7), new_surface(ARG(3), ARG(1), ARG(2), 0, 1, 0));
++    RET(9, S_OK);
++}
++W(dev9_CreateOffscreenPlainSurface) {
++    if (!ARG(5) || ARG(6)) RET(7, D3DERR_INVALIDCALL);
++    uint32_t surface = new_surface(ARG(3), ARG(1), ARG(2), 0, 0, 1);
++    Surface *data = com_data(surface);
++    data->pool = ARG(4);
++    W32(ARG(5), surface);
++    RET(7, S_OK);
++}
++static void bind_surface9(uint32_t *slot, uint32_t owned, uint32_t next) {
++    if (*slot == next) return;
++    ComObj *object = com_get(next);
++    if (object && next != owned) object->refs++;
++    if (*slot != owned) com_release(*slot);
++    *slot = next;
++}
++
++W(dev9_SetDepthStencilSurface) {
++    Device *d = dev(c);
++    ComObj *object = com_get(ARG(1));
++    if (ARG(1) && (!object || object->type != RT_SURFACE ||
++                   !((Surface *)object->data)->is_depth))
++        RET(2, D3DERR_INVALIDCALL);
++    bind_surface9(&d->st.depth_stencil, d->depth, ARG(1));
++    RET(2, S_OK);
++}
++W(dev9_SetRenderTarget) {
++    if (ARG(1)) RET(3, D3DERR_INVALIDCALL);
++    Device *d = dev(c);
++    ComObj *object = com_get(ARG(2));
++    if (!object || object->type != RT_SURFACE) RET(3, D3DERR_INVALIDCALL);
++    Surface *surface = object->data;
++    if (surface->is_depth || !surface->is_rt) RET(3, D3DERR_INVALIDCALL);
++    bind_surface9(&d->st.render_target, d->backbuffer, ARG(2));
++    d->st.viewport.x = d->st.viewport.y = 0;
++    d->st.viewport.w = surface->width; d->st.viewport.h = surface->height;
++    d->st.viewport.minz = 0.f; d->st.viewport.maxz = 1.f;
++    RET(3, S_OK);
++}
++W(dev9_GetRenderTarget) {
++    if (ARG(1) || !ARG(2)) RET(3, D3DERR_INVALIDCALL);
++    out_addref(ARG(2), dev(c)->st.render_target);
++    RET(3, S_OK);
++}
++typedef struct {
++    uint32_t count;
++    uint8_t elements[65][8];
++} D3D9Declaration;
++
++W(decl9_GetDevice) { out_addref(ARG(1), g_device_object); RET(2, S_OK); }
++W(decl9_GetDeclaration) {
++    D3D9Declaration *decl = com_data(THIS);
++    if (!decl || !ARG(2)) RET(3, D3DERR_INVALIDCALL);
++    uint32_t capacity = R32(ARG(2));
++    W32(ARG(2), decl->count);
++    if (!ARG(1)) RET(3, S_OK);
++    if (capacity < decl->count) RET(3, 0x88760867u /* D3DERR_MOREDATA */);
++    memcpy(HP(ARG(1)), decl->elements, decl->count * sizeof decl->elements[0]);
++    RET(3, S_OK);
++}
++static const ComMethod d3d9_decl_methods[] = {
++    { "QueryInterface", 2, com_QueryInterface }, { "AddRef", 0, com_AddRef }, { "Release", 0, com_Release },
++    { "GetDevice", 1, decl9_GetDevice }, { "GetDeclaration", 2, decl9_GetDeclaration },
++};
++static ComInterface d3d9_decl = { "IDirect3DVertexDeclaration9", d3d9_decl_methods, 5, 0, free };
++W(dev9_CreateVertexDeclaration) {
++    if (!ARG(1) || !ARG(2)) RET(3, D3DERR_INVALIDCALL);
++    uint32_t count = 0;
++    while (count < 65 && R16(ARG(1) + count * 8) != 0xff) count++;
++    if (count >= 65) RET(3, D3DERR_INVALIDCALL);
++    D3D9Declaration *decl = calloc(1, sizeof *decl);
++    if (!decl) RET(3, 0x8007000eu);
++    decl->count = count + 1;
++    memcpy(decl->elements, HP(ARG(1)), decl->count * sizeof decl->elements[0]);
++    W32(ARG(2), com_new(&d3d9_decl, 0, decl));
++    RET(3, S_OK);
++}
++W(dev9_SetVertexDeclaration) {
++    Device *d = dev(c);
++    ComObj *next = com_get(ARG(1));
++    if (ARG(1) && (!next || next->iface != &d3d9_decl)) RET(2, D3DERR_INVALIDCALL);
++    if (next) next->refs++;
++    com_release(d->d3d9_decl);
++    d->d3d9_decl = ARG(1);
++    RET(2, S_OK);
++}
++W(dev9_GetVertexDeclaration) {
++    if (!ARG(1)) RET(2, D3DERR_INVALIDCALL);
++    out_addref(ARG(1), dev(c)->d3d9_decl);
++    RET(2, S_OK);
++}
++typedef struct {
++    uint32_t handle;
++    Shader shader;
++} D3D9Shader;
++
++static void destroy_shader9(void *data) {
++    D3D9Shader *object = data;
++    g_shaders[(object->handle - 0x10001u) / 2u] = NULL;
++    free(object->shader.code);
++    free(object);
++}
++W(shader9_GetFunction) {
++    D3D9Shader *object = com_data(THIS);
++    if (!object || !ARG(2)) RET(3, D3DERR_INVALIDCALL);
++    uint32_t size = object->shader.code_len * 4, capacity = R32(ARG(2));
++    W32(ARG(2), size);
++    if (ARG(1) && capacity < size) RET(3, 0x88760867u);
++    if (ARG(1)) memcpy(HP(ARG(1)), object->shader.code, size);
++    RET(3, S_OK);
++}
++static const ComMethod shader9_methods[] = {
++    { "QueryInterface", 2, com_QueryInterface }, { "AddRef", 0, com_AddRef }, { "Release", 0, com_Release },
++    { "GetDevice", 1, decl9_GetDevice }, { "GetFunction", 2, shader9_GetFunction },
++};
++static ComInterface vertex_shader9 = { "IDirect3DVertexShader9", shader9_methods, 5, 0, destroy_shader9 };
++static ComInterface pixel_shader9 = { "IDirect3DPixelShader9", shader9_methods, 5, 0, destroy_shader9 };
++
++static void create_shader9(CPU *c, int pixel) {
++    uint32_t code = ARG(1), out = ARG(2);
++    if (!code || !out || (R32(code) >> 16) != (pixel ? 0xffffu : 0xfffeu))
++        RET(3, D3DERR_INVALIDCALL);
++    D3D9Shader *object = calloc(1, sizeof *object);
++    if (!object) RET(3, 0x8007000eu);
++    object->shader.pixel = pixel;
++    object->shader.code_len = copy_tokens(code, 0xffffu, &object->shader.code);
++    if (!object->shader.code_len) {
++        free(object);
++        RET(3, D3DERR_INVALIDCALL);
++    }
++    object->handle = new_shader(&object->shader);
++    if (!object->handle) {
++        free(object->shader.code);
++        free(object);
++        RET(3, 0x8007000eu);
++    }
++    if (g_log_d3d) fprintf(stderr, "[d3d9] %s shader version %08x (%u tokens)\n",
++                           pixel ? "pixel" : "vertex", R32(code), object->shader.code_len);
++    W32(out, com_new(pixel ? &pixel_shader9 : &vertex_shader9, 0, object));
++    RET(3, S_OK);
++}
++W(dev9_CreateVertexShader) { create_shader9(c, 0); }
++W(dev9_CreatePixelShader) { create_shader9(c, 1); }
++static void set_shader9(CPU *c, int pixel) {
++    Device *d = dev(c);
++    ComObj *next = com_get(ARG(1));
++    if (ARG(1) && (!next || next->iface != (pixel ? &pixel_shader9 : &vertex_shader9)))
++        RET(2, D3DERR_INVALIDCALL);
++    uint32_t *bound = pixel ? &d->d3d9_pixel_shader : &d->d3d9_vertex_shader;
++    if (next) next->refs++;
++    com_release(*bound);
++    *bound = ARG(1);
++    uint32_t handle = next ? ((D3D9Shader *)next->data)->handle : 0;
++    if (pixel) d->st.ps = handle; else d->st.vs = handle ? handle : d->d3d9_fvf;
++    RET(2, S_OK);
++}
++W(dev9_SetVertexShader) { set_shader9(c, 0); }
++W(dev9_SetPixelShader) { set_shader9(c, 1); }
++W(dev9_GetVertexShader) { out_addref(ARG(1), dev(c)->d3d9_vertex_shader); RET(2, S_OK); }
++W(dev9_GetPixelShader) { out_addref(ARG(1), dev(c)->d3d9_pixel_shader); RET(2, S_OK); }
++static uint32_t sampler9_stage(uint32_t state) {
++    static const uint8_t map[] = { 0, 13, 14, 25, 15, 16, 17, 18, 19, 20, 21 };
++    return state < sizeof map ? map[state] : 0;
++}
++W(dev9_SetSamplerState) {
++    uint32_t sampler = ARG(1), stage = sampler9_stage(ARG(2));
++    if (sampler >= 8 || !stage) RET(4, D3DERR_INVALIDCALL);
++    dev(c)->st.tss[sampler][stage] = ARG(3);
++    RET(4, S_OK);
++}
++W(dev9_GetSamplerState) {
++    uint32_t sampler = ARG(1), stage = sampler9_stage(ARG(2));
++    if (sampler >= 8 || !stage || !ARG(3)) RET(4, D3DERR_INVALIDCALL);
++    W32(ARG(3), dev(c)->st.tss[sampler][stage]);
++    RET(4, S_OK);
++}
++W(dev9_SetNPatchMode) {
++    RET(2, (ARG(1) & 0x7fffffffu) == 0 ? S_OK : D3DERR_NOTAVAILABLE);
++}
++static uint32_t dds_texture(uint32_t source, uint32_t size, int cube) {
++    if (!source || size < 128 || R32(source) != 0x20534444u || R32(source + 4) != 124 ||
++        R32(source + 76) != 32) return 0;
++    uint32_t height = R32(source + 12), width = R32(source + 16);
++    uint32_t levels = R32(source + 28), flags = R32(source + 80);
++    uint32_t caps = R32(source + 112);
++    if (!levels) levels = 1;
++    if (!width || !height || width > 4096 || height > 4096 || levels > 13) return 0;
++    if (cube && (width != height || (caps & 0xfe00u) != 0xfe00u)) return 0;
++    if (!cube && (caps & 0x200u)) return 0;
++    uint32_t format = R32(source + 84);
++    if (flags & 4) {
++        if (!format_is_dxt(format)) return 0;
++    } else {
++        if (R32(source + 88) != 32 || R32(source + 92) != 0x00ff0000 ||
++            R32(source + 96) != 0x0000ff00 || R32(source + 100) != 0x000000ff) return 0;
++        format = R32(source + 104) ? FMT_A8R8G8B8 : FMT_X8R8G8B8;
++    }
++    uint32_t max_levels = 1;
++    for (uint32_t dim = width > height ? width : height; dim > 1; dim >>= 1) max_levels++;
++    if (levels > max_levels) return 0;
++    uint32_t face_size = 0;
++    for (uint32_t level = 0; level < levels; level++) {
++        uint32_t w = width >> level ? width >> level : 1;
++        uint32_t h = height >> level ? height >> level : 1;
++        face_size += level_pitch(format, w) * level_rows(format, h);
++    }
++    uint32_t faces = cube ? 6u : 1u;
++    if (face_size > (size - 128) / faces) return 0;
++    uint32_t object = create_texture(width, height, levels, 0, format, 1, cube);
++    Texture *texture = com_data(object);
++    uint32_t offset = 128;
++    for (uint32_t face = 0; face < faces; face++)
++        for (uint32_t level = 0; level < levels; level++) {
++            memcpy(HP(texture->mem[face][level]), HP(source + offset), texture->size[level]);
++            offset += texture->size[level];
++        }
++    return object;
++}
++void w_D3DXCreateCubeTextureFromFileInMemory(CPU *c) {
++    if (!ARG(3)) RET(4, D3DERR_INVALIDCALL);
++    uint32_t object = dds_texture(ARG(1), ARG(2), 1);
++    W32(ARG(3), object);
++    RET(4, object ? S_OK : 0x88760b59u);
++}
++typedef struct {
++    uint32_t vertices, faces, stride, options, device;
++    uint32_t vb, ib;
++} D3DXMesh;
++
++static void destroy_mesh(void *data) {
++    D3DXMesh *mesh = data;
++    com_release(mesh->vb);
++    com_release(mesh->ib);
++    com_release(mesh->device);
++    free(mesh);
++}
++
++W(mesh_GetNumFaces) { D3DXMesh *m = com_data(THIS); RET(1, m->faces); }
++W(mesh_GetNumVertices) { D3DXMesh *m = com_data(THIS); RET(1, m->vertices); }
++W(mesh_GetStride) { D3DXMesh *m = com_data(THIS); RET(1, m->stride); }
++W(mesh_GetOptions) { D3DXMesh *m = com_data(THIS); RET(1, m->options); }
++W(mesh_GetDevice) { D3DXMesh *m = com_data(THIS); out_addref(ARG(1), m->device); RET(2, S_OK); }
++W(mesh_GetVertexBuffer) { D3DXMesh *m = com_data(THIS); out_addref(ARG(1), m->vb); RET(2, S_OK); }
++W(mesh_GetIndexBuffer) { D3DXMesh *m = com_data(THIS); out_addref(ARG(1), m->ib); RET(2, S_OK); }
++W(mesh_LockVertexBuffer) { D3DXMesh *m = com_data(THIS); Buffer *b = com_data(m->vb); W32(ARG(2), b->mem); RET(3, S_OK); }
++W(mesh_LockIndexBuffer) { D3DXMesh *m = com_data(THIS); Buffer *b = com_data(m->ib); W32(ARG(2), b->mem); RET(3, S_OK); }
++W(mesh_UnlockVertexBuffer) { D3DXMesh *m = com_data(THIS); Buffer *b = com_data(m->vb); b->version++; RET(1, S_OK); }
++W(mesh_UnlockIndexBuffer) { D3DXMesh *m = com_data(THIS); Buffer *b = com_data(m->ib); b->version++; RET(1, S_OK); }
++W(mesh_OptimizeInplace) {
++    /* Keep the original face/vertex order. The caller can use the buffers as supplied. */
++    if (ARG(3) || ARG(4) || ARG(5)) RET(6, D3DERR_NOTAVAILABLE);
++    RET(6, S_OK);
++}
++
++static const ComMethod mesh_methods[29] = {
++    [0] = {"QueryInterface", 2, com_QueryInterface},
++    [1] = {"AddRef", 0, com_AddRef},
++    [2] = {"Release", 0, com_Release},
++    [4] = {"GetNumFaces", 0, mesh_GetNumFaces},
++    [5] = {"GetNumVertices", 0, mesh_GetNumVertices},
++    [8] = {"GetNumBytesPerVertex", 0, mesh_GetStride},
++    [9] = {"GetOptions", 0, mesh_GetOptions},
++    [10] = {"GetDevice", 1, mesh_GetDevice},
++    [13] = {"GetVertexBuffer", 1, mesh_GetVertexBuffer},
++    [14] = {"GetIndexBuffer", 1, mesh_GetIndexBuffer},
++    [15] = {"LockVertexBuffer", 2, mesh_LockVertexBuffer},
++    [16] = {"UnlockVertexBuffer", 0, mesh_UnlockVertexBuffer},
++    [17] = {"LockIndexBuffer", 2, mesh_LockIndexBuffer},
++    [18] = {"UnlockIndexBuffer", 0, mesh_UnlockIndexBuffer},
++    [22] = {"GenerateAdjacency", 2, NULL},
++    [27] = {"OptimizeInplace", 5, mesh_OptimizeInplace},
++};
++static ComInterface mesh_interface = {"ID3DXMesh", mesh_methods, 29, 0, destroy_mesh};
++
++void w_D3DXCreateMesh(CPU *c) {
++    static const uint8_t element_size[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8};
++    ComObj *device = com_get(ARG(4));
++    if (!device || device->type != RT_DEVICE || !ARG(3) || !ARG(5))
++        RET(6, D3DERR_INVALIDCALL);
++    W32(ARG(5), 0);
++    uint32_t stride = 0;
++    for (uint32_t i = 0;; i++) {
++        if (i == 65) RET(6, D3DERR_INVALIDCALL);
++        uint32_t element = ARG(3) + i * 8;
++        uint32_t stream = R16(element), type = R8(element + 4);
++        if (stream == 255) break;
++        if (stream || type >= sizeof element_size) RET(6, D3DERR_INVALIDCALL);
++        uint32_t end = R16(element + 2) + element_size[type];
++        if (end > stride) stride = end;
++    }
++    uint32_t index_size = (ARG(2) & 1) ? 4 : 2;
++    if (!stride || ARG(1) > UINT32_MAX / stride || ARG(0) > UINT32_MAX / (3 * index_size))
++        RET(6, D3DERR_INVALIDCALL);
++    D3DXMesh *mesh = calloc(1, sizeof *mesh);
++    if (!mesh) RET(6, 0x8007000eu);
++    mesh->faces = ARG(0);
++    mesh->vertices = ARG(1);
++    mesh->options = ARG(2);
++    mesh->stride = stride;
++    mesh->device = ARG(4);
++    device->refs++;
++    mesh->vb = create_buffer(0, mesh->vertices * stride, 0, 0, 1);
++    mesh->ib = create_buffer(1, mesh->faces * 3 * index_size, 0,
++                             index_size == 4 ? FMT_INDEX32 : FMT_INDEX16, 1);
++    W32(ARG(5), com_new(&mesh_interface, 0, mesh));
++    RET(6, S_OK);
++}
++
++void brian_insert_effect(CPU *c) {
++    uint32_t list = R32(c->esp + 4), node = R32(c->esp + 8);
++    uint32_t first = R32(list);
++    W32(node + 0x10, 0);
++    W32(node + 0x14, first);
++    if (first) W32(first + 0x10, node);
++    W32(list, node);
++}
++
++void w_D3DXFilterTexture(CPU *c) {
++    ComObj *object = com_get(ARG(0));
++    if (!object || (object->type != RT_TEXTURE && object->type != RT_CUBETEXTURE))
++        RET(4, D3DERR_INVALIDCALL);
++    Texture *texture = object->data;
++    uint32_t source = ARG(2) == 0xffffffffu ? 0 : ARG(2);
++    if (source >= texture->levels) RET(4, D3DERR_INVALIDCALL);
++    if (source + 1 == texture->levels) RET(4, S_OK);
++    if (texture->format != FMT_A8R8G8B8 && texture->format != FMT_X8R8G8B8)
++        RET(4, D3DERR_NOTAVAILABLE);
++    for (uint32_t face = 0; face < texture->faces; face++) {
++        for (uint32_t level = source + 1; level < texture->levels; level++) {
++            uint32_t previous = level - 1;
++            if (!texture->mem[face][previous] || !texture->mem[face][level])
++                RET(4, D3DERR_INVALIDCALL);
++            const uint8_t *src = HP(texture->mem[face][previous]);
++            uint8_t *dst = HP(texture->mem[face][level]);
++            for (uint32_t y = 0; y < texture->lh[level]; y++) {
++                uint32_t y0 = y * 2, y1 = y0 + (y0 + 1 < texture->lh[previous]);
++                for (uint32_t x = 0; x < texture->lw[level]; x++) {
++                    uint32_t x0 = x * 2, x1 = x0 + (x0 + 1 < texture->lw[previous]);
++                    const uint8_t *a = src + y0 * texture->pitch[previous];
++                    const uint8_t *b = src + y1 * texture->pitch[previous];
++                    for (uint32_t channel = 0; channel < 4; channel++) {
++                        uint32_t sum = a[4*x0 + channel] + a[4*x1 + channel]
++                                     + b[4*x0 + channel] + b[4*x1 + channel];
++                        dst[y * texture->pitch[level] + 4*x + channel] = (sum + 2) / 4;
++                    }
++                }
++            }
++        }
++    }
++    texture->version++;
++    RET(4, S_OK);
++}
++
++void w_D3DXCreateTextureFromFileInMemoryEx(CPU *c) {
++    uint32_t out = ARG(14), info = ARG(12);
++    if (!out) RET(15, D3DERR_INVALIDCALL);
++    uint32_t object = dds_texture(ARG(1), ARG(2), 0);
++    W32(out, object);
++    if (!object) RET(15, 0x88760b59u);
++    Texture *texture = com_data(object);
++    if (info) {
++        W32(info, texture->width); W32(info + 4, texture->height); W32(info + 8, 1);
++        W32(info + 12, texture->levels); W32(info + 16, texture->format);
++        W32(info + 20, RT_TEXTURE); W32(info + 24, 4 /* D3DXIFF_DDS */);
++    }
++    RET(15, S_OK);
++}
++static const ComMethod effect_pool_methods[] = {
++    { "QueryInterface", 2, com_QueryInterface }, { "AddRef", 0, com_AddRef }, { "Release", 0, com_Release },
++};
++static ComInterface effect_pool = { "ID3DXEffectPool", effect_pool_methods, 3, 0, free };
++void w_D3DXCreateEffectPool(CPU *c) {
++    if (!ARG(0)) RET(1, D3DERR_INVALIDCALL);
++    W32(ARG(0), com_new(&effect_pool, 0, NULL));
++    RET(1, S_OK);
++}
++W(dev9_CreateQuery) {
++    if (ARG(2)) W32(ARG(2), 0);
++    RET(3, D3DERR_NOTAVAILABLE);
++}
++#define D9(slot, method, nargs, handler) [slot] = { #method, nargs, handler }
++static const ComMethod d3d9_device_methods[119] = {
++    D9(0, QueryInterface, 2, com_QueryInterface), D9(1, AddRef, 0, com_AddRef),
++    D9(2, Release, 0, com_Release), D9(3, TestCooperativeLevel, 0, dev_TestCooperativeLevel),
++    D9(4, GetAvailableTextureMem, 0, dev_GetAvailableTextureMem),
++    D9(5, EvictManagedResources, 0, dev_TestCooperativeLevel),
++    D9(6, GetDirect3D, 1, dev_GetDirect3D), D9(7, GetDeviceCaps, 1, dev9_GetDeviceCaps),
++    D9(8, GetDisplayMode, 2, dev9_GetDisplayMode),
++    D9(9, GetCreationParameters, 1, dev_GetCreationParameters),
++    D9(10, SetCursorProperties, 3, dev_SetCursorProperties),
++    D9(11, SetCursorPosition, 3, dev_SetCursorPosition), D9(12, ShowCursor, 1, dev_ShowCursor),
++    D9(16, Reset, 1, dev_Reset), D9(17, Present, 4, dev_Present), D9(18, GetBackBuffer, 4, dev9_GetBackBuffer),
++    D9(23, CreateTexture, 8, dev9_CreateTexture),
++    D9(25, CreateCubeTexture, 7, dev9_CreateCubeTexture),
++    D9(26, CreateVertexBuffer, 6, dev9_CreateVertexBuffer),
++    D9(27, CreateIndexBuffer, 6, dev9_CreateIndexBuffer),
++    D9(28, CreateRenderTarget, 8, dev9_CreateRenderTarget),
++    D9(29, CreateDepthStencilSurface, 8, dev9_CreateDepthStencilSurface),
++    D9(31, UpdateTexture, 2, dev_UpdateTexture),
++    D9(36, CreateOffscreenPlainSurface, 6, dev9_CreateOffscreenPlainSurface),
++    D9(37, SetRenderTarget, 2, dev9_SetRenderTarget), D9(38, GetRenderTarget, 2, dev9_GetRenderTarget),
++    D9(39, SetDepthStencilSurface, 1, dev9_SetDepthStencilSurface),
++    D9(40, GetDepthStencilSurface, 1, dev_GetDepthStencilSurface),
++    D9(41, BeginScene, 0, dev_BeginScene), D9(42, EndScene, 0, dev_EndScene), D9(43, Clear, 6, dev_Clear),
++    D9(44, SetTransform, 2, dev_SetTransform), D9(45, GetTransform, 2, dev_GetTransform),
++    D9(46, MultiplyTransform, 2, dev_MultiplyTransform), D9(47, SetViewport, 1, dev_SetViewport),
++    D9(48, GetViewport, 1, dev_GetViewport), D9(49, SetMaterial, 1, dev_SetMaterial),
++    D9(50, GetMaterial, 1, dev_GetMaterial), D9(51, SetLight, 2, dev_SetLight),
++    D9(52, GetLight, 2, dev_GetLight), D9(53, LightEnable, 2, dev_LightEnable),
++    D9(54, GetLightEnable, 2, dev_GetLightEnable), D9(55, SetClipPlane, 2, dev_SetClipPlane),
++    D9(56, GetClipPlane, 2, dev_GetClipPlane), D9(57, SetRenderState, 2, dev_SetRenderState),
++    D9(58, GetRenderState, 2, dev_GetRenderState), D9(64, GetTexture, 2, dev_GetTexture),
++    D9(65, SetTexture, 2, dev_SetTexture), D9(66, GetTextureStageState, 3, dev_GetTextureStageState),
++    D9(67, SetTextureStageState, 3, dev_SetTextureStageState), D9(68, GetSamplerState, 3, dev9_GetSamplerState), D9(69, SetSamplerState, 3, dev9_SetSamplerState),
++    D9(70, ValidateDevice, 1, dev_ValidateDevice),
++    D9(79, SetNPatchMode, 1, dev9_SetNPatchMode),
++    D9(81, DrawPrimitive, 3, dev_DrawPrimitive), D9(82, DrawIndexedPrimitive, 6, dev9_DrawIndexedPrimitive), D9(83, DrawPrimitiveUP, 4, dev_DrawPrimitiveUP),
++    D9(84, DrawIndexedPrimitiveUP, 8, dev_DrawIndexedPrimitiveUP),
++    D9(86, CreateVertexDeclaration, 2, dev9_CreateVertexDeclaration),
++    D9(87, SetVertexDeclaration, 1, dev9_SetVertexDeclaration),
++    D9(88, GetVertexDeclaration, 1, dev9_GetVertexDeclaration),
++    D9(89, SetFVF, 1, dev9_SetFVF), D9(90, GetFVF, 1, dev9_GetFVF),
++    D9(100, SetStreamSource, 4, dev9_SetStreamSource),
++    D9(104, SetIndices, 1, dev9_SetIndices), D9(105, GetIndices, 1, dev9_GetIndices),
++    D9(91, CreateVertexShader, 2, dev9_CreateVertexShader),
++    D9(92, SetVertexShader, 1, dev9_SetVertexShader), D9(93, GetVertexShader, 1, dev9_GetVertexShader),
++    D9(106, CreatePixelShader, 2, dev9_CreatePixelShader),
++    D9(107, SetPixelShader, 1, dev9_SetPixelShader), D9(108, GetPixelShader, 1, dev9_GetPixelShader),
++    D9(94, SetVertexShaderConstantF, 3, dev_SetVertexShaderConstant),
++    D9(95, GetVertexShaderConstantF, 3, dev_GetVertexShaderConstant),
++    D9(109, SetPixelShaderConstantF, 3, dev_SetPixelShaderConstant),
++    D9(110, GetPixelShaderConstantF, 3, dev_GetPixelShaderConstant),
++    D9(118, CreateQuery, 2, dev9_CreateQuery),
++};
++#undef D9
++ComInterface brian_d3d9_device = { "IDirect3DDevice9", d3d9_device_methods, 119, 0 };
++#endif
++
+ /* ------------------------------------------------------------------ common resource methods */
+ 
+ static void out_addref(uint32_t out, uint32_t obj);
+@@ -866,7 +1523,11 @@ static uint32_t texture_surface(uint32_t tex_obj, Texture *t, uint32_t face, uin
+         s->format = t->format; s->width = t->lw[level]; s->height = t->lh[level]; s->pitch = t->pitch[level];
+         s->mem = t->mem[face][level]; s->container = tex_obj; s->face = (int)face; s->level = (int)level;
+         s->is_rt = (t->usage & 1) != 0; s->is_depth = (t->usage & 2) != 0;
+-        t->surfaces[face][level] = com_new(&IDirect3DSurface8_i, RT_SURFACE, s);
++        ComInterface *iface = &IDirect3DSurface8_i;
++#ifdef RC_BRIAN_LARA
++        if (g_d3d9_device) iface = &d3d9_surface;
++#endif
++        t->surfaces[face][level] = com_new(iface, RT_SURFACE, s);
+     }
+     ComObj *o = com_get(t->surfaces[face][level]);
+     if (o) o->refs++;
+@@ -964,6 +1625,36 @@ static const ComMethod cube_methods[] = {
+ };
+ static ComInterface IDirect3DCubeTexture8_i = { "IDirect3DCubeTexture8", cube_methods, 19, 0, destroy_texture };
+ 
++#ifdef RC_BRIAN_LARA
++W(tex9_SetAutoGenFilterType) { RET(2, D3DERR_NOTAVAILABLE); }
++W(tex9_GetAutoGenFilterType) { RET(1, 0); }
++W(tex9_GenerateMipSubLevels) { RET(1, 0); }
++W(tex9_GetLevelDesc) {
++    Texture *texture = com_data(THIS);
++    uint32_t level = ARG(1), out = ARG(2);
++    if (!texture || level >= texture->levels || !out) RET(3, D3DERR_INVALIDCALL);
++    write_desc(out, texture->format, RT_SURFACE, texture->usage, texture->pool, 0,
++               texture->lw[level], texture->lh[level]);
++    RET(3, S_OK);
++}
++#define TEXTURE9_METHODS BASETEXTURE_METHODS, \
++    { "SetAutoGenFilterType", 1, tex9_SetAutoGenFilterType }, \
++    { "GetAutoGenFilterType", 0, tex9_GetAutoGenFilterType }, \
++    { "GenerateMipSubLevels", 0, tex9_GenerateMipSubLevels }, \
++    { "GetLevelDesc", 2, tex9_GetLevelDesc }
++static const ComMethod texture9_methods[] = {
++    TEXTURE9_METHODS, { "GetSurfaceLevel", 2, tx_GetSurfaceLevel },
++    { "LockRect", 4, tx_LockRect }, { "UnlockRect", 1, tx_UnlockRect }, { "AddDirtyRect", 1, tx_AddDirtyRect },
++};
++static const ComMethod cube9_methods[] = {
++    TEXTURE9_METHODS, { "GetCubeMapSurface", 3, cube_GetCubeMapSurface },
++    { "LockRect", 5, cube_LockRect }, { "UnlockRect", 2, cube_UnlockRect }, { "AddDirtyRect", 2, cube_AddDirtyRect },
++};
++#undef TEXTURE9_METHODS
++static ComInterface d3d9_texture = { "IDirect3DTexture9", texture9_methods, 22, 0, destroy_texture };
++static ComInterface d3d9_cube = { "IDirect3DCubeTexture9", cube9_methods, 22, 0, destroy_texture };
++#endif
++
+ static const ComMethod vol_methods[] = {
+     BASETEXTURE_METHODS, { "GetLevelDesc", 2, NULL }, { "GetVolumeLevel", 2, NULL }, { "LockBox", 4, NULL },
+     { "UnlockBox", 1, NULL }, { "AddDirtyBox", 1, NULL },
+@@ -1008,6 +1699,27 @@ static const ComMethod surf_methods[] = {
+ };
+ static ComInterface IDirect3DSurface8_i = { "IDirect3DSurface8", surf_methods, 11, 0, destroy_surface };
+ 
++#ifdef RC_BRIAN_LARA
++W(surf9_GetDesc) {
++    Surface *s = com_data(THIS);
++    uint32_t desc = ARG(1);
++    if (!s || !desc) RET(2, D3DERR_INVALIDCALL);
++    W32(desc, s->format); W32(desc + 4, RT_SURFACE);
++    W32(desc + 8, s->is_rt ? 1 : s->is_depth ? 2 : s->usage);
++    W32(desc + 12, s->pool); W32(desc + 16, 0); W32(desc + 20, 0);
++    W32(desc + 24, s->width); W32(desc + 28, s->height);
++    RET(2, S_OK);
++}
++static const ComMethod d3d9_surface_methods[17] = {
++    RESOURCE_METHODS,
++    { "GetContainer", 2, surf_GetContainer }, { "GetDesc", 1, surf9_GetDesc },
++    { "LockRect", 3, surf_LockRect }, { "UnlockRect", 0, surf_UnlockRect },
++};
++static ComInterface d3d9_surface = {
++    "IDirect3DSurface9", d3d9_surface_methods, 17, 0, destroy_surface
++};
++#endif
++
+ /* Vertex / index buffers */
+ W(buf_Lock) {
+     Buffer *b = com_data(THIS);
+diff --git a/host/d3d8.h b/host/d3d8.h
+index 39efd02..86a94ac 100644
+--- a/host/d3d8.h
++++ b/host/d3d8.h
+@@ -85,11 +85,16 @@ typedef struct Device {
+     uint32_t frame;
+     uint32_t draws_this_frame;
+     int recording_block;
++#ifdef RC_BRIAN_LARA
++    uint32_t d3d9_decl, d3d9_vertex_shader, d3d9_pixel_shader, d3d9_fvf;
++#endif
+ } Device;
+ 
+ Shader *shader_get(uint32_t handle);
+ uint32_t gpu_new_id(void);
+ uint32_t format_bpp(uint32_t fmt);   /* bits per pixel; DXT1 = 4, DXT2-5 = 8 */
+ int format_is_dxt(uint32_t fmt);
++int texture_to_rgba8(uint32_t fmt, const uint8_t *src, uint32_t pitch, uint32_t width, uint32_t height,
++                     uint8_t *dst, const uint8_t *palette);
+ 
+ #endif
+diff --git a/host/d3dx9_effect.c b/host/d3dx9_effect.c
+new file mode 100644
+index 0000000..60f5a89
+--- /dev/null
++++ b/host/d3dx9_effect.c
+@@ -0,0 +1,283 @@
++/* Compiled D3DX9 effect metadata. Rendering passes require a shader backend. */
++#ifdef RC_BRIAN_LARA
++#include "com.h"
++
++#define EFFECT_TAG 0xfeff0901u
++#define INVALID_DATA 0x88760b59u
++
++typedef struct {
++    uint32_t blob, size, parameter_count, technique_count, state_manager, active_technique;
++    uint32_t parameters[128], textures[128], techniques[32];
++    uint8_t *values[128];
++} Effect;
++
++static int consume(uint32_t *cursor, uint32_t size, uint32_t count, uint32_t stride) {
++    if (*cursor > size || count > (size - *cursor) / stride) return 0;
++    *cursor += count * stride;
++    return 1;
++}
++
++static int parse_effect(Effect *effect) {
++    uint32_t cursor = R32(effect->blob - 4);
++    if (!consume(&cursor, effect->size, 4, 4)) return 0;
++    uint32_t header = effect->blob + cursor - 16;
++    effect->parameter_count = R32(header);
++    effect->technique_count = R32(header + 4);
++    if (effect->parameter_count > 128 || effect->technique_count > 32) return 0;
++    for (uint32_t i = 0; i < effect->parameter_count; i++) {
++        if (!consume(&cursor, effect->size, 1, 16)) return 0;
++        effect->parameters[i] = effect->blob + cursor - 16;
++        if (!consume(&cursor, effect->size, R32(effect->parameters[i] + 12), 8)) return 0;
++    }
++    for (uint32_t i = 0; i < effect->technique_count; i++) {
++        if (!consume(&cursor, effect->size, 1, 12)) return 0;
++        uint32_t technique = effect->blob + cursor - 12;
++        effect->techniques[i] = technique;
++        if (!consume(&cursor, effect->size, R32(technique + 4), 8)) return 0;
++        uint32_t passes = R32(technique + 8);
++        for (uint32_t pass = 0; pass < passes; pass++) {
++            if (!consume(&cursor, effect->size, 1, 12)) return 0;
++            uint32_t record = effect->blob + cursor - 12;
++            if (!consume(&cursor, effect->size, R32(record + 4), 8) ||
++                !consume(&cursor, effect->size, R32(record + 8), 16)) return 0;
++        }
++    }
++    return 1;
++}
++
++static uint32_t effect_name(Effect *effect, uint32_t offset) {
++    if (offset > effect->size - 4) return 0;
++    uint32_t address = effect->blob + offset;
++    uint32_t size = R32(address);
++    if (!size || size > effect->size - offset - 4 || R8(address + 3 + size)) return 0;
++    return address + 4;
++}
++
++static void effect_GetParameterDesc(CPU *c) {
++    Effect *effect = com_data(THIS);
++    uint32_t record = ARG(1), out = ARG(2);
++    if (!out) RET(3, INVALID_DATA);
++    uint32_t index = 0;
++    while (index < effect->parameter_count && effect->parameters[index] != record) index++;
++    if (index == effect->parameter_count) RET(3, INVALID_DATA);
++    uint32_t offset = R32(record);
++    if (offset > effect->size - 20) RET(3, INVALID_DATA);
++    uint32_t type = effect->blob + offset;
++    uint32_t kind = R32(type + 4), rows = 0, cols = 0, members = 0, bytes = 0;
++    uint32_t elements = R32(type + 16);
++    if (kind < 4 && offset <= effect->size - 28) {
++        rows = R32(type + (kind == 1 ? 24 : 20));
++        cols = R32(type + (kind == 1 ? 20 : 24));
++        if (rows <= 4 && cols <= 4 && elements <= 4096)
++            bytes = 4 * rows * cols * (elements ? elements : 1);
++    } else if (kind == 4 && R32(type) < 10) {
++        bytes = 4;
++    } else if (kind == 5 && offset <= effect->size - 24) {
++        members = R32(type + 20);
++    }
++    W32(out, effect_name(effect, R32(type + 8)));
++    W32(out + 4, effect_name(effect, R32(type + 12)));
++    W32(out + 8, kind); W32(out + 12, R32(type));
++    W32(out + 16, rows); W32(out + 20, cols); W32(out + 24, elements);
++    W32(out + 28, R32(record + 12)); W32(out + 32, members);
++    W32(out + 36, R32(record + 8)); W32(out + 40, bytes);
++    RET(3, S_OK);
++}
++static void effect_GetParameter(CPU *c) {
++    Effect *effect = com_data(THIS);
++    RET(3, !ARG(1) && ARG(2) < effect->parameter_count ? effect->parameters[ARG(2)] : 0);
++}
++static void effect_GetParameterByName(CPU *c) {
++    Effect *effect = com_data(THIS);
++    if (ARG(1) || !ARG(2)) RET(3, 0);
++    for (uint32_t i = 0; i < effect->parameter_count; i++) {
++        uint32_t offset = R32(effect->parameters[i]);
++        if (offset > effect->size - 12) continue;
++        uint32_t name = effect_name(effect, R32(effect->blob + offset + 8));
++        if (name && !strcmp(GSTR(name), GSTR(ARG(2)))) RET(3, effect->parameters[i]);
++    }
++    RET(3, 0);
++}
++static void effect_GetTechnique(CPU *c) {
++    Effect *effect = com_data(THIS);
++    RET(2, ARG(1) < effect->technique_count ? effect->techniques[ARG(1)] : 0);
++}
++static void effect_GetTechniqueByName(CPU *c) {
++    Effect *effect = com_data(THIS);
++    if (!ARG(1)) RET(2, 0);
++    for (uint32_t i = 0; i < effect->technique_count; i++) {
++        uint32_t name = effect_name(effect, R32(effect->techniques[i]));
++        if (name && !strcmp(GSTR(name), GSTR(ARG(1)))) RET(2, effect->techniques[i]);
++    }
++    RET(2, 0);
++}
++static void effect_SetStateManager(CPU *c) {
++    Effect *effect = com_data(THIS);
++    effect->state_manager = ARG(1);
++    RET(2, S_OK);
++}
++static void effect_GetStateManager(CPU *c) {
++    Effect *effect = com_data(THIS);
++    if (!ARG(1)) RET(2, INVALID_DATA);
++    W32(ARG(1), effect->state_manager);
++    RET(2, S_OK);
++}
++static void effect_SetTechnique(CPU *c) {
++    Effect *effect = com_data(THIS);
++    for (uint32_t i = 0; i < effect->technique_count; i++) {
++        if (effect->techniques[i] != ARG(1)) continue;
++        effect->active_technique = ARG(1);
++        RET(2, S_OK);
++    }
++    RET(2, INVALID_DATA);
++}
++static void effect_ValidateTechnique(CPU *c) {
++    Effect *effect = com_data(THIS);
++    for (uint32_t i = 0; i < effect->technique_count; i++) {
++        if (effect->techniques[i] == ARG(1) && R32(ARG(1) + 8) == 0) RET(2, S_OK);
++    }
++    RET(2, INVALID_DATA);
++}
++static void effect_GetCurrentTechnique(CPU *c) {
++    Effect *effect = com_data(THIS);
++    RET(1, effect->active_technique);
++}
++static void effect_GetDesc(CPU *c) {
++    Effect *effect = com_data(THIS);
++    uint32_t out = ARG(1);
++    if (!out) RET(2, INVALID_DATA);
++    W32(out, 0); W32(out + 4, effect->parameter_count);
++    W32(out + 8, effect->technique_count); W32(out + 12, 0);
++    RET(2, S_OK);
++}
++static void effect_GetTechniqueDesc(CPU *c) {
++    Effect *effect = com_data(THIS);
++    uint32_t technique = ARG(1), out = ARG(2);
++    if (!out) RET(3, INVALID_DATA);
++    for (uint32_t i = 0; i < effect->technique_count; i++) {
++        if (effect->techniques[i] != technique) continue;
++        W32(out, effect_name(effect, R32(technique)));
++        W32(out + 4, R32(technique + 8)); W32(out + 8, R32(technique + 4));
++        RET(3, S_OK);
++    }
++    RET(3, INVALID_DATA);
++}
++static uint32_t effect_parameter_index(const Effect *effect, uint32_t handle) {
++    for (uint32_t i = 0; i < effect->parameter_count; i++)
++        if (effect->parameters[i] == handle) return i;
++    return 128;
++}
++static uint32_t parameter_size(Effect *effect, uint32_t index) {
++    uint32_t offset = R32(effect->parameters[index]);
++    if (offset > effect->size - 28) return 0;
++    uint32_t type = effect->blob + offset;
++    uint32_t kind = R32(type + 4), count = R32(type + 16);
++    if (kind >= 4) return 0;
++    uint32_t a = R32(type + 20), b = R32(type + 24);
++    return a && a <= 4 && b && b <= 4 && count <= 4096 ? 4 * a * b * (count ? count : 1) : 0;
++}
++static void parameter_transfer(CPU *c, unsigned nargs, uint32_t size, int write, int scalar) {
++    Effect *effect = com_data(THIS);
++    uint32_t index = effect_parameter_index(effect, ARG(1));
++    if (index >= 128 || !size || (!scalar && !ARG(2))) RET(nargs, INVALID_DATA);
++    uint32_t capacity = parameter_size(effect, index);
++    if (size > capacity) RET(nargs, INVALID_DATA);
++    if (!effect->values[index]) {
++        uint32_t offset = R32(effect->parameters[index] + 4);
++        if (offset > effect->size || capacity > effect->size - offset) RET(nargs, INVALID_DATA);
++        effect->values[index] = malloc(capacity);
++        if (!effect->values[index]) RET(nargs, 0x8007000eu);
++        memcpy(effect->values[index], HP(effect->blob + offset), capacity);
++    }
++    if (!write) memcpy(HP(ARG(2)), effect->values[index], size);
++    else if (scalar) {
++        uint32_t value = ARG(2);
++        memcpy(effect->values[index], &value, 4);
++    } else memcpy(effect->values[index], HP(ARG(2)), size);
++    RET(nargs, S_OK);
++}
++static void effect_SetValue(CPU *c) { parameter_transfer(c, 4, ARG(3), 1, 0); }
++static void effect_GetValue(CPU *c) { parameter_transfer(c, 4, ARG(3), 0, 0); }
++static void effect_SetScalar(CPU *c) { parameter_transfer(c, 3, 4, 1, 1); }
++static void effect_GetScalar(CPU *c) { parameter_transfer(c, 3, 4, 0, 0); }
++static void effect_SetVector(CPU *c) { parameter_transfer(c, 3, 16, 1, 0); }
++static void effect_GetVector(CPU *c) { parameter_transfer(c, 3, 16, 0, 0); }
++static void effect_SetMatrix(CPU *c) { parameter_transfer(c, 3, 64, 1, 0); }
++static void effect_GetMatrix(CPU *c) { parameter_transfer(c, 3, 64, 0, 0); }
++static void effect_SetTexture(CPU *c) {
++    Effect *effect = com_data(THIS);
++    for (uint32_t i = 0; i < effect->parameter_count; i++) {
++        if (effect->parameters[i] != ARG(1)) continue;
++        ComObj *texture = com_get(ARG(2));
++        if (ARG(2) && !texture) RET(3, INVALID_DATA);
++        if (texture) texture->refs++;
++        com_release(effect->textures[i]);
++        effect->textures[i] = ARG(2);
++        RET(3, S_OK);
++    }
++    RET(3, INVALID_DATA);
++}
++static void destroy_effect(void *data) {
++    Effect *effect = data;
++    for (uint32_t i = 0; i < effect->parameter_count && i < 128; i++) {
++        com_release(effect->textures[i]);
++        free(effect->values[i]);
++    }
++    heap_free(effect->blob - 8);
++    free(effect);
++}
++static void effect_DeviceLifecycle(CPU *c) {
++    /* Effect metadata and parameter values live in host memory, independently of the device. */
++    RET(1, S_OK);
++}
++
++static const ComMethod effect_methods[80] = {
++    [0] = { "QueryInterface", 2, com_QueryInterface },
++    [1] = { "AddRef", 0, com_AddRef }, [2] = { "Release", 0, com_Release },
++    [3] = { "GetDesc", 1, effect_GetDesc },
++    [4] = { "GetParameterDesc", 2, effect_GetParameterDesc },
++    [5] = { "GetTechniqueDesc", 2, effect_GetTechniqueDesc },
++    [8] = { "GetParameter", 2, effect_GetParameter },
++    [9] = { "GetParameterByName", 2, effect_GetParameterByName },
++    [12] = { "GetTechnique", 1, effect_GetTechnique },
++    [13] = { "GetTechniqueByName", 1, effect_GetTechniqueByName },
++    [20] = { "SetValue", 3, effect_SetValue }, [21] = { "GetValue", 3, effect_GetValue },
++    [22] = { "SetBool", 2, effect_SetScalar }, [23] = { "GetBool", 2, effect_GetScalar },
++    [26] = { "SetInt", 2, effect_SetScalar }, [27] = { "GetInt", 2, effect_GetScalar },
++    [30] = { "SetFloat", 2, effect_SetScalar }, [31] = { "GetFloat", 2, effect_GetScalar },
++    [34] = { "SetVector", 2, effect_SetVector }, [35] = { "GetVector", 2, effect_GetVector },
++    [38] = { "SetMatrix", 2, effect_SetMatrix }, [39] = { "GetMatrix", 2, effect_GetMatrix },
++    [52] = { "SetTexture", 2, effect_SetTexture },
++    [58] = { "SetTechnique", 1, effect_SetTechnique },
++    [60] = { "ValidateTechnique", 1, effect_ValidateTechnique },
++    [59] = { "GetCurrentTechnique", 0, effect_GetCurrentTechnique },
++    [69] = { "OnLostDevice", 0, effect_DeviceLifecycle },
++    [70] = { "OnResetDevice", 0, effect_DeviceLifecycle },
++    [71] = { "SetStateManager", 1, effect_SetStateManager },
++    [72] = { "GetStateManager", 1, effect_GetStateManager },
++};
++static ComInterface effect_interface = { "ID3DXEffect", effect_methods, 80, 0, destroy_effect };
++
++void w_D3DXCreateEffect(CPU *c) {
++    uint32_t source = ARG(1), size = ARG(2), out = ARG(7);
++    if (!out) RET(9, INVALID_DATA);
++    W32(out, 0);
++    if (ARG(8)) W32(ARG(8), 0);
++    if (!source || size < 24 || size > 1024u * 1024u || R32(source) != EFFECT_TAG) RET(9, INVALID_DATA);
++    Effect *effect = calloc(1, sizeof *effect);
++    if (!effect) RET(9, 0x8007000eu);
++    uint32_t copy = heap_alloc(size, 0);
++    memcpy(HP(copy), HP(source), size);
++    effect->blob = copy + 8;
++    effect->size = size - 8;
++    if (!parse_effect(effect)) {
++        destroy_effect(effect);
++        RET(9, INVALID_DATA);
++    }
++    if (effect->technique_count) effect->active_technique = effect->techniques[0];
++    LOG("[d3dx9] parsed effect: %u parameters, %u techniques\n",
++        effect->parameter_count, effect->technique_count);
++    W32(out, com_new(&effect_interface, 0, effect));
++    RET(9, S_OK);
++}
++#endif
+diff --git a/host/d3dx9_math.c b/host/d3dx9_math.c
+new file mode 100644
+index 0000000..36228a5
+--- /dev/null
++++ b/host/d3dx9_math.c
+@@ -0,0 +1,70 @@
++#ifdef RC_BRIAN_LARA
++#include "win32.h"
++#include <math.h>
++
++void w_D3DXMatrixMultiply(CPU *c) {
++    uint32_t out = ARG(0), left = ARG(1), right = ARG(2);
++    float result[16];
++    for (unsigned row = 0; row < 4; row++)
++        for (unsigned col = 0; col < 4; col++) {
++            float value = 0.f;
++            for (unsigned i = 0; i < 4; i++)
++                value += RF32(left + 4 * (row * 4 + i)) * RF32(right + 4 * (i * 4 + col));
++            result[row * 4 + col] = value;
++        }
++    memcpy(HP(out), result, sizeof result);
++    RET(3, out);
++}
++
++void w_D3DXVec4Transform(CPU *c) {
++    uint32_t out = ARG(0), vector = ARG(1), matrix = ARG(2);
++    float result[4];
++    for (unsigned col = 0; col < 4; col++) {
++        float value = 0.f;
++        for (unsigned row = 0; row < 4; row++)
++            value += RF32(vector + 4 * row) * RF32(matrix + 4 * (row * 4 + col));
++        result[col] = value;
++    }
++    memcpy(HP(out), result, sizeof result);
++    RET(3, out);
++}
++
++void w_D3DXMatrixInverse(CPU *c) {
++    uint32_t out = ARG(0), det_out = ARG(1), matrix = ARG(2);
++    double a[4][8] = {{0}};
++    for (unsigned r = 0; r < 4; r++) {
++        for (unsigned j = 0; j < 4; j++) a[r][j] = RF32(matrix + 4 * (r * 4 + j));
++        a[r][r + 4] = 1;
++    }
++    double det = 1;
++    for (unsigned col = 0; col < 4; col++) {
++        unsigned pivot = col;
++        for (unsigned r = col + 1; r < 4; r++)
++            if (fabs(a[r][col]) > fabs(a[pivot][col])) pivot = r;
++        if (a[pivot][col] == 0) {
++            if (det_out) WF32(det_out, 0);
++            RET(3, 0);
++        }
++        if (pivot != col) {
++            for (unsigned j = 0; j < 8; j++) {
++                double v = a[pivot][j];
++                a[pivot][j] = a[col][j];
++                a[col][j] = v;
++            }
++            det = -det;
++        }
++        double divisor = a[col][col];
++        det *= divisor;
++        for (unsigned j = 0; j < 8; j++) a[col][j] /= divisor;
++        for (unsigned r = 0; r < 4; r++) {
++            if (r == col) continue;
++            double factor = a[r][col];
++            for (unsigned j = 0; j < 8; j++) a[r][j] -= factor * a[col][j];
++        }
++    }
++    for (unsigned r = 0; r < 4; r++)
++        for (unsigned j = 0; j < 4; j++) WF32(out + 4 * (r * 4 + j), (float)a[r][j + 4]);
++    if (det_out) WF32(det_out, (float)det);
++    RET(3, out);
++}
++#endif
+diff --git a/host/dinput.c b/host/dinput.c
+index 773be83..0c65bc5 100644
+--- a/host/dinput.c
++++ b/host/dinput.c
+@@ -409,7 +409,7 @@ static ComInterface IDirectInputDevice_i = { "IDirectInputDeviceA", didev_method
+ 
+ /* ------------------------------------------------------------------ IDirectInput */
+ 
+-static uint32_t create_device(const uint8_t *guid) {
++static uint32_t create_device_with_interface(const uint8_t *guid, ComInterface *iface) {
+     DIDev *d = calloc(1, sizeof *d);
+     d->kind = !memcmp(guid, GUID_SysKeyboard, 16) ? DEV_KEYBOARD : !memcmp(guid, GUID_SysMouse, 16) ? DEV_MOUSE : 0;
+     int pad = d->kind ? -1 : pad_from_guid(guid);
+@@ -421,16 +421,16 @@ static uint32_t create_device(const uint8_t *guid) {
+     if (!d->kind) { free(d); return 0; }
+     if (pad >= 0) LOG("[dinput] CreateDevice(gamepad %d)\n", pad);
+     else LOG("[dinput] CreateDevice(%s)\n", d->kind == DEV_KEYBOARD ? "keyboard" : "mouse");
+-    return com_new(&IDirectInputDevice_i, 0, d);
++    return com_new(iface, 0, d);
+ }
+ 
+ W(di_CreateDevice) {
+-    uint32_t dev = create_device(HP(ARG(1)));
++    uint32_t dev = create_device_with_interface(HP(ARG(1)), &IDirectInputDevice_i);
+     W32(ARG(2), dev);
+     RET(4, dev ? S_OK : 0x80040154u /* DIERR_DEVICENOTREG */);
+ }
+ W(di_CreateDeviceEx) {
+-    uint32_t dev = create_device(HP(ARG(1)));
++    uint32_t dev = create_device_with_interface(HP(ARG(1)), &IDirectInputDevice_i);
+     W32(ARG(3), dev);
+     RET(5, dev ? S_OK : 0x80040154u);
+ }
+@@ -485,3 +485,54 @@ void w_DirectInputCreateA(CPU *c) {
+     W32(ARG(2), com_new(&IDirectInput_i, 0, NULL));
+     RET(4, S_OK);
+ }
++
++#ifdef RC_BRIAN_LARA
++W(di8_EnumDevices) {
++    uint32_t type = ARG(1), cb = ARG(2), ref = ARG(3), flags = ARG(4);
++    if (!cb) RET(5, 0x80070057u);
++    if ((type == 0 || type == 2 || type == 0x12) &&
++        !enum_one(c, cb, ref, GUID_SysMouse, GUID_SysMouse, 0x0212, "Mouse")) RET(5, S_OK);
++    if ((type == 0 || type == 3 || type == 0x13) &&
++        !enum_one(c, cb, ref, GUID_SysKeyboard, GUID_SysKeyboard, 0x0413, "Keyboard")) RET(5, S_OK);
++    if ((type == 0 || type == 4 || type == 0x15) && !(flags & 0x100))
++        for (int i = 0; i < num_pads(); i++) {
++            uint8_t instance[16], product[16];
++            pad_guid(instance, 1, i);
++            pad_guid(product, 0, i);
++            if (!enum_one(c, cb, ref, instance, product, 0x00010215u, PAD_NAME)) break;
++        }
++    RET(5, S_OK);
++}
++static void di8_CreateDevice(CPU *c);
++static const ComMethod di8_methods[11] = {
++    { "QueryInterface", 2, com_QueryInterface }, { "AddRef", 0, com_AddRef }, { "Release", 0, com_Release },
++    { "CreateDevice", 3, di8_CreateDevice }, { "EnumDevices", 4, di8_EnumDevices },
++    { "GetDeviceStatus", 1, di_GetDeviceStatus }, { "RunControlPanel", 2, di_RunControlPanel },
++    { "Initialize", 2, di_Initialize }, { "FindDevice", 3, di_FindDevice },
++};
++static ComInterface direct_input8 = { "IDirectInput8A", di8_methods, 11, 0 };
++W(dev8_GetImageInfo) { RET(2, DIERR_UNSUPPORTED); }
++static ComMethod didev8_methods[32];
++static ComInterface direct_input8_device = { "IDirectInputDevice8A", didev8_methods, 32, 0, free };
++static pthread_once_t di8_device_once = PTHREAD_ONCE_INIT;
++static void init_di8_device(void) {
++    memcpy(didev8_methods, didev_methods, sizeof didev_methods);
++    didev8_methods[31] = (ComMethod){"GetImageInfo", 1, dev8_GetImageInfo};
++}
++W(di8_CreateDevice) {
++    if (!ARG(1) || !ARG(2) || ARG(3)) RET(4, 0x80070057u);
++    pthread_once(&di8_device_once, init_di8_device);
++    uint32_t device = create_device_with_interface(HP(ARG(1)), &direct_input8_device);
++    W32(ARG(2), device);
++    RET(4, device ? S_OK : 0x80040154u);
++}
++void w_DirectInput8Create(CPU *c) {
++    static const uint8_t iid[16] = {0x30, 0x80, 0x79, 0xBF, 0x3A, 0x48, 0xA2, 0x4D,
++                                   0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00};
++    if (!ARG(3)) RET(5, 0x80070057u);
++    W32(ARG(3), 0);
++    if (!ARG(2) || memcmp(HP(ARG(2)), iid, sizeof iid)) RET(5, E_NOINTERFACE);
++    W32(ARG(3), com_new(&direct_input8, 0, NULL));
++    RET(5, S_OK);
++}
++#endif
+diff --git a/host/kernel32.c b/host/kernel32.c
+index 9cd370c..9d0c9f2 100644
+--- a/host/kernel32.c
++++ b/host/kernel32.c
+@@ -477,7 +477,13 @@ static pthread_mutex_t *cs_for(uint32_t key) { return &cs_get(key)->m; }
+ /* Deterministic mode: ownership is tracked here and a contended Enter blocks in the scheduler (a host
+    mutex would block while holding the scheduler's baton). */
+ static int cs_free(void *p) { return ((CS *)p)->owner == NULL; }
+-W(InitializeCriticalSection) { memset(HP(ARG(0)), 0, 24); W32(ARG(0) + 4, 0xFFFFFFFFu); cs_for(ARG(0)); RET(1, 0); }
++static void init_critical_section(uint32_t address) {
++    memset(HP(address), 0, 24);
++    W32(address + 4, 0xFFFFFFFFu);
++    cs_for(address);
++}
++W(InitializeCriticalSection) { init_critical_section(ARG(0)); RET(1, 0); }
++W(InitializeCriticalSectionAndSpinCount) { init_critical_section(ARG(0)); RET(2, 1); }
+ W(DeleteCriticalSection) { RET(1, 0); }
+ W(EnterCriticalSection) {
+     if (!sched_active()) { pthread_mutex_lock(cs_for(ARG(0))); RET(1, 0); }
+@@ -666,9 +672,38 @@ static uint32_t wait_one(uint32_t h, uint32_t ms) {
+ W(WaitForSingleObject) {
+     extern uint32_t g_det_waits;
+     if (on_game_thread()) g_det_waits++;
++#ifdef RC_BRIAN_LARA
++    if (!handle_get(ARG(0), -1)) {
++        set_error(ERROR_INVALID_HANDLE);
++        RET(2, 0xffffffffu);
++    }
++#endif
+     RET(2, wait_one(ARG(0), ARG(1)));
+ }
+ 
++#ifdef RC_BRIAN_LARA
++W(WaitForMultipleObjects) {
++    uint32_t count = ARG(0), handles = ARG(1), ms = ARG(3);
++    if (!count || count > 64 || !handles || ARG(2)) {
++        set_error(87 /* ERROR_INVALID_PARAMETER */);
++        RET(4, 0xffffffffu);
++    }
++    double deadline = host_seconds() + ms / 1000.0;
++    for (;;) {
++        for (uint32_t index = 0; index < count; index++) {
++            uint32_t handle = R32(handles + 4 * index);
++            if (!handle_get(handle, -1)) {
++                set_error(ERROR_INVALID_HANDLE);
++                RET(4, 0xffffffffu);
++            }
++            if (wait_one(handle, 0) == 0) RET(4, index);
++        }
++        if (ms != 0xffffffffu && host_seconds() >= deadline) RET(4, 0x102u);
++        usleep(1000);
++    }
++}
++#endif
++
+ /* Deterministic mode: a timed block. A zero-length sleep (a yield) also lets RC_DET_YIELD_US (default
+    1000) of virtual time pass: Cricket 07's intro-movie player spins on
+    SleepEx(0) until the next movie frame is due, and with only the 1 us per clock read that took ~6,600
+@@ -706,8 +741,19 @@ typedef struct { GuestThread *t; uint32_t start, param; Sync *sync; int suspende
+                  pthread_cond_t go_cv; void *sched; } ThreadStart;
+ static int thread_resumed(void *p) { return !((ThreadStart *)p)->suspended; }
+ 
++static __thread ThreadStart *current_thread_start;
++
++static void signal_thread_exit(ThreadStart *ts, uint32_t code) {
++    pthread_mutex_lock(&ts->sync->m);
++    ts->sync->exit_code = code;
++    ts->sync->finished = 1;
++    pthread_cond_broadcast(&ts->sync->cv);
++    pthread_mutex_unlock(&ts->sync->m);
++}
++
+ static void *thread_main(void *arg) {
+     ThreadStart *ts = arg;
++    current_thread_start = ts;
+     t_self = ts->t;
+     CPU *c = &ts->t->cpu;
+     fpu_sync_rounding(c);
+@@ -719,11 +765,7 @@ static void *thread_main(void *arg) {
+     PUSH32(c, ts->param);
+     PUSH32(c, GUEST_RETURN_SENTINEL);
+     call_indirect(c, ts->start);
+-    pthread_mutex_lock(&ts->sync->m);
+-    ts->sync->finished = 1;
+-    ts->sync->exit_code = c->eax;
+-    pthread_cond_broadcast(&ts->sync->cv);
+-    pthread_mutex_unlock(&ts->sync->m);
++    signal_thread_exit(ts, c->eax);
+     LOG("[kernel32] thread %x exits with %u\n", ts->t->id, c->eax);
+     guest_vfree(R32(ts->t->tib + 0x08));   /* its guest stack and TIB: no guest code runs on them any more */
+     guest_vfree(ts->t->tib);
+@@ -797,6 +839,7 @@ W(ResumeThread) {
+ }
+ W(ExitThread) {
+     LOG("[kernel32] ExitThread(%u)\n", ARG(0));
++    if (current_thread_start) signal_thread_exit(current_thread_start, ARG(0));
+     sched_exit();
+     pthread_exit(NULL);
+ }
+@@ -814,15 +857,53 @@ W(DuplicateHandle) {
+     if (ARG(3)) W32(ARG(3), ARG(1) == 0xFFFFFFFEu ? 0x1FFFFFFCu : ARG(1));
+     RET(7, 1);
+ }
+-W(CloseHandle) { handle_close(ARG(0)); RET(1, 1); }
++W(CloseHandle) {
++#ifdef RC_BRIAN_LARA
++    if (!handle_get(ARG(0), -1)) {
++        set_error(ERROR_INVALID_HANDLE);
++        RET(1, 0);
++    }
++#endif
++    handle_close(ARG(0));
++    RET(1, 1);
++}
+ 
+ /* ------------------------------------------------------------------ files */
+ 
++W(SetFileAttributesA) {
++    char host[1024];
++    struct stat st;
++    if (!map_path(GSTR(ARG(0)), host, sizeof host) || stat(host, &st) != 0) {
++        set_error(ERROR_FILE_NOT_FOUND);
++        RET(2, 0);
++    }
++    /* The read-only attribute maps onto the owner's write permission. */
++    mode_t mode = ARG(1) & 1 ? st.st_mode & ~S_IWUSR : st.st_mode | S_IWUSR;
++    if (chmod(host, mode) != 0) {
++        set_error(ERROR_ACCESS_DENIED);
++        RET(2, 0);
++    }
++    RET(2, 1);
++}
++
+ W(CreateFileA) {
+     const char *name = GSTR(ARG(0));
+     uint32_t access = ARG(1), disp = ARG(4);
+     char host[1024];
+     int exists = map_path(name, host, sizeof host);
++#ifdef RC_BRIAN_LARA
++    if (!exists && disp == 3 && !(access & 0x40000000u) && !strncasecmp(name, "Data\\Teams\\", 11)) {
++        const char *player = strstr(name, "\\Players\\");
++        if (player && !strchr(player + 9, '\\') && !strchr(player + 9, '/')) {
++            char shared[512], resolved[1024];
++            int length = snprintf(shared, sizeof shared, "Data%s", player);
++            if (length > 0 && (size_t)length < sizeof shared && map_path(shared, resolved, sizeof resolved)) {
++                snprintf(host, sizeof host, "%s", resolved);
++                exists = 1;
++            }
++        }
++    }
++#endif
+     int fl = 0;
+     if ((access & 0xC0000000u) == 0xC0000000u) fl = O_RDWR;
+     else if (access & 0x40000000u) fl = O_WRONLY;
+@@ -865,13 +946,43 @@ W(CreateFileW) {
+ W(ReadFile) {
+     WinHandle *x = handle_get(ARG(0), H_FILE);
+     if (!x) { set_error(ERROR_INVALID_HANDLE); RET(5, 0); }
++    uint32_t operation = ARG(4);
++    uint64_t offset = operation ? ((uint64_t)R32(operation + 12) << 32) | R32(operation + 8) : 0;
++    if (offset > INT64_MAX) { set_error(87); RET(5, 0); }
+     /* Windows only returns short reads at end of file; host reads can stop early, so loop */
+     uint32_t want = ARG(2), got = 0;
+     ssize_t n = 0;
+-    while (got < want && (n = read(x->fd, HP(ARG(1) + got), want - got)) > 0) got += (uint32_t)n;
++    while (got < want) {
++        n = operation ? pread(x->fd, HP(ARG(1) + got), want - got, (off_t)(offset + got))
++                      : read(x->fd, HP(ARG(1) + got), want - got);
++        if (n < 0 && errno == EINTR) continue;
++        if (n <= 0) break;
++        got += (uint32_t)n;
++    }
++    if (operation) {
++        W32(operation, n < 0 ? 0xc0000001u : 0);
++        W32(operation + 4, got);
++        kernel_set_event(R32(operation + 16) & ~1u);
++    }
++    if (n < 0) set_error(1117 /* ERROR_IO_DEVICE */);
+     if (ARG(3)) W32(ARG(3), got);
+     RET(5, n >= 0);
+ }
++W(GetOverlappedResult) {
++    uint32_t operation = ARG(1);
++    if (!handle_get(ARG(0), H_FILE) || !operation || !ARG(2)) {
++        set_error(ERROR_INVALID_HANDLE);
++        RET(4, 0);
++    }
++    uint32_t result = R32(operation);
++    if (result) {
++        set_error(result == 0x103 ? 996 /* ERROR_IO_INCOMPLETE */ : 1117);
++        RET(4, 0);
++    }
++    W32(ARG(2), R32(operation + 4));
++    RET(4, 1);
++}
++
+ W(WriteFile) {
+     uint32_t h = ARG(0);
+     if (h == STD_OUT || h == STD_ERR) {
+@@ -1048,6 +1159,14 @@ W(GetDiskFreeSpaceA) {
+     if (ARG(4)) W32(ARG(4), 0x200000);
+     RET(5, 1);
+ }
++W(GetDiskFreeSpaceExA) {
++    /* Match the capacity reported by GetDiskFreeSpaceA for the guest volume. */
++    const uint64_t free_bytes = 8ull * 512 * 0x100000;
++    if (ARG(1)) W64(ARG(1), free_bytes);
++    if (ARG(2)) W64(ARG(2), free_bytes * 2);
++    if (ARG(3)) W64(ARG(3), free_bytes);
++    RET(4, 1);
++}
+ W(GetVolumeInformationA) {
+     const char *r = ARG(0) ? GSTR(ARG(0)) : "C:\\";
+     const char *label = (r[0] == 'D' || r[0] == 'd') ? "CRICKET07" : "SYSTEM";
+@@ -1150,16 +1269,19 @@ static const ImportHandler list[] = {
+     K(GetTimeZoneInformation), K(GetDateFormatA), K(GetTimeFormatA), K(HeapCreate), K(HeapDestroy),
+     K(GetProcessHeap), K(HeapAlloc), K(HeapFree), K(HeapReAlloc), K(HeapSize), K(GlobalAlloc), K(GlobalFree),
+     K(LocalFree), K(VirtualAlloc), K(VirtualFree), K(VirtualProtect), K(VirtualQuery), K(TlsAlloc), K(TlsFree),
+-    K(TlsGetValue), K(TlsSetValue), K(InitializeCriticalSection), K(DeleteCriticalSection),
++    K(TlsGetValue), K(TlsSetValue), K(InitializeCriticalSection), K(InitializeCriticalSectionAndSpinCount), K(DeleteCriticalSection),
+     K(EnterCriticalSection), K(LeaveCriticalSection), K(InterlockedIncrement), K(InterlockedDecrement),
+     K(InterlockedExchange), K(CreateEventA), K(SetEvent), K(ResetEvent), K(CreateMutexA), K(ReleaseMutex),
++#ifdef RC_BRIAN_LARA
++    K(WaitForMultipleObjects),
++#endif
+     K(CreateSemaphoreA), K(ReleaseSemaphore), K(WaitForSingleObject), K(Sleep), K(SleepEx), K(CreateThread),
+     K(ResumeThread), K(ExitThread), K(TerminateThread), K(GetExitCodeThread), K(SetThreadPriority),
+-    K(GetThreadPriority), K(SetThreadAffinityMask), K(DuplicateHandle), K(CloseHandle), K(CreateFileA),
+-    K(CreateFileW), K(ReadFile), K(WriteFile), K(SetFilePointer), K(GetFileSize), K(FlushFileBuffers),
++    K(GetThreadPriority), K(SetThreadAffinityMask), K(DuplicateHandle), K(CloseHandle), K(CreateFileA), K(SetFileAttributesA),
++    K(CreateFileW), K(ReadFile), K(GetOverlappedResult), K(WriteFile), K(SetFilePointer), K(GetFileSize), K(FlushFileBuffers),
+     K(SetEndOfFile), K(DeleteFileA), K(MoveFileA), K(CreateDirectoryA), K(RemoveDirectoryA), K(FindFirstFileA),
+     K(FindNextFileA), K(FindClose), K(GetCurrentDirectoryA), K(SetCurrentDirectoryA), K(GetFullPathNameA),
+-    K(GetLogicalDrives), K(GetLogicalDriveStringsA), K(GetDriveTypeA), K(GetDiskFreeSpaceA),
++    K(GetLogicalDrives), K(GetLogicalDriveStringsA), K(GetDriveTypeA), K(GetDiskFreeSpaceA), K(GetDiskFreeSpaceExA),
+     K(GetVolumeInformationA), K(CreateFileMappingA), K(MapViewOfFile), K(UnmapViewOfFile), K(FindResourceA),
+     K(FindResourceW), K(LoadResource), K(LockResource), K(SizeofResource), K(GetConsoleMode), K(SetConsoleMode),
+     K(SetConsoleCtrlHandler), K(WriteConsoleA), K(ReadConsoleInputA), K(PeekConsoleInputA),
+diff --git a/host/main.c b/host/main.c
+index 1252e23..edfa713 100644
+--- a/host/main.c
++++ b/host/main.c
+@@ -101,6 +101,13 @@ int main(int argc, char **argv) {
+     snprintf(exe, sizeof exe, "%s/%s", g_game_root, getenv("RC_EXE") ? getenv("RC_EXE") : PROFILE_EXE);
+     if (load_image(exe, &g_img)) return 1;
+     register_all_functions();
++#ifdef RC_BRIAN_LARA
++    /* This recovered window-rectangle call uses a wrapped trampoline. */
++    if (R32(0x0048c007u) == 0x01ee2716u) {
++        GuestFn rectangle = find_import_handler("USER32.DLL!GetWindowRect");
++        if (rectangle) register_function(0x01ee2716u, rectangle);
++    }
++#endif
+     fprintf(stderr, "loaded %s: %u imports, %u of them implemented\n", exe, g_img.num_imports, n);
+ 
+     /* The window and its event loop must live on the main thread (macOS); the game gets its own
+diff --git a/host/misc.c b/host/misc.c
+index 46a6da2..576dc53 100644
+--- a/host/misc.c
++++ b/host/misc.c
+@@ -67,6 +67,11 @@ W(RegCloseKey) {
+     if (i < 64) g_open_keys[i][0] = 0;
+     RET(1, 0);
+ }
++W(RegFlushKey) {
++    uint32_t key = ARG(0), index = key - 0x00060000u;
++    int valid = (index < 64 && g_open_keys[index][0]) || (key >= 0x80000000u && key <= 0x80000006u);
++    RET(1, valid ? 0 : 6);
++}
+ W(RegQueryValueExA) {
+     uint32_t i = ARG(0) - 0x00060000u;
+     const char *key = i < 64 ? g_open_keys[i] : "";
+@@ -88,7 +93,7 @@ W(RegQueryValueExA) {
+ }
+ 
+ #define A(name) IMPORT("ADVAPI32.DLL", name)
+-static const ImportHandler adv_list[] = { A(RegOpenKeyA), A(RegOpenKeyExA), A(RegCloseKey), A(RegQueryValueExA) };
++static const ImportHandler adv_list[] = { A(RegOpenKeyA), A(RegOpenKeyExA), A(RegCloseKey), A(RegFlushKey), A(RegQueryValueExA) };
+ const ImportTable advapi32_imports = { adv_list, sizeof adv_list / sizeof adv_list[0] };
+ 
+ /* ================================================================== WINMM */
+@@ -244,7 +249,104 @@ static void w_DebugSetMute(CPU *c) { RET(0, 0); }
+ static void w_ValidateVertexShader(CPU *c) { if (ARG(4)) W32(ARG(4), 0); RET(5, 0); }
+ static void w_ValidatePixelShader(CPU *c) { if (ARG(3)) W32(ARG(3), 0); RET(4, 0); }
+ 
++#ifdef RC_BRIAN_LARA
++void w_Direct3DCreate9(CPU *c);
++void w_DirectInput8Create(CPU *c);
++void w_alcGetString(CPU *c);
++void w_alcGetError(CPU *c);
++void w_alcCreateContext(CPU *c);
++void w_alcOpenDevice(CPU *c);
++void w_alcIsExtensionPresent(CPU *c);
++void w_D3DXMatrixInverse(CPU *c);
++void w_D3DXVec4Transform(CPU *c);
++void w_D3DXMatrixMultiply(CPU *c);
++void w_D3DXCreateEffectPool(CPU *c);
++void w_D3DXCreateEffect(CPU *c);
++void w_D3DXCreateCubeTextureFromFileInMemory(CPU *c);
++void brian_match_pitch_path(CPU *c) {
++    /* The browser fixture exercises the default Hard pitch at Sir Vivian Richards. */
++    static const char pitch[] = "Pitches\\Pitch_hard\\Pitch.bag";
++    uint32_t out = R32(c->esp + 4);
++    memcpy(HP(out), pitch, sizeof pitch);
++    c->eax = out;
++}
++
++void brian_unavailable_effect_category(CPU *c) {
++    c->eax = 0xffffffffu;
++}
++
++void brian_menu_archive_callback(CPU *c) {
++    uint32_t sp = c->esp, bx = c->ebx, bp = c->ebp, si = c->esi, di = c->edi;
++    uint32_t argument = R32(sp + 4);
++    /* The match has a separate progress screen. Leave its optional Lara archive
++       at the constructor's unopened sentinel when the packed callback is unavailable. */
++    if (R32(sp) == 0x0042c635u) return;
++    PUSH32(c, argument);
++    PUSH32(c, c->ecx);
++    PUSH32(c, 0x0045ed8bu);
++    call_indirect(c, 0x0062ee9eu);
++    c->esp = sp;
++    c->ebx = bx;
++    c->ebp = bp;
++    c->esi = si;
++    c->edi = di;
++}
++
++void w_D3DXCreateMesh(CPU *c);
++void w_D3DXFilterTexture(CPU *c);
++void w_D3DXLoadSurfaceFromSurface(CPU *c);
++void w_D3DXCreateTextureFromFileInMemoryEx(CPU *c);
++/* This runtime provides no guest sockets. Report the documented startup error. */
++static _Thread_local unsigned com_initializations;
++W(CoInitialize) { RET(1, com_initializations++ ? 1u : 0u); }
++W(CoUninitialize) { if (com_initializations) com_initializations--; RET(0, 0); }
++W(CoCreateInstance) {
++    if (ARG(4)) W32(ARG(4), 0);
++    RET(5, 0x80040154u /* REGDB_E_CLASSNOTREG */);
++}
++W(ShellExecuteAUnavailable) {
++    LOG("[shell] guest requested %s\n", ARG(2) ? GSTR(ARG(2)) : "");
++    RET(6, 5u /* SE_ERR_ACCESSDENIED */);
++}
++W(WSAStartupOffline) { RET(2, 10091u /* WSASYSNOTREADY */); }
++W(socketOffline) { RET(3, 0xffffffffu /* INVALID_SOCKET */); }
++W(WSACleanupOffline) { RET(0, 0xffffffffu); }
++W(WSAGetLastErrorOffline) { RET(0, 10093u /* WSANOTINITIALISED */); }
++/* Profile values are read-only in this host. */
++W(RegCreateKeyExAReadOnly) { RET(9, 5u /* ERROR_ACCESS_DENIED */); }
++W(RegSetValueExAReadOnly) { RET(6, 5u /* ERROR_ACCESS_DENIED */); }
++#endif
++
+ static const ImportHandler dx_list[] = {
++#ifdef RC_BRIAN_LARA
++    { "OLE32.DLL!CoInitialize", w_CoInitialize },
++    { "OLE32.DLL!CoUninitialize", w_CoUninitialize },
++    { "OLE32.DLL!CoCreateInstance", w_CoCreateInstance },
++    { "D3D9.DLL!Direct3DCreate9", w_Direct3DCreate9 },
++    { "DINPUT8.DLL!DirectInput8Create", w_DirectInput8Create },
++    { "OPENAL32.DLL!alcGetString", w_alcGetString },
++    { "OPENAL32.DLL!alcGetError", w_alcGetError },
++    { "OPENAL32.DLL!alcCreateContext", w_alcCreateContext },
++    { "OPENAL32.DLL!alcOpenDevice", w_alcOpenDevice },
++    { "OPENAL32.DLL!alcIsExtensionPresent", w_alcIsExtensionPresent },
++    { "D3DX9_27.DLL!D3DXMatrixInverse", w_D3DXMatrixInverse },
++    { "D3DX9_27.DLL!D3DXVec4Transform", w_D3DXVec4Transform },
++    { "D3DX9_27.DLL!D3DXMatrixMultiply", w_D3DXMatrixMultiply },
++    { "D3DX9_27.DLL!D3DXCreateEffectPool", w_D3DXCreateEffectPool },
++    { "D3DX9_27.DLL!D3DXCreateEffect", w_D3DXCreateEffect },
++    { "D3DX9_27.DLL!D3DXCreateCubeTextureFromFileInMemory", w_D3DXCreateCubeTextureFromFileInMemory },
++    { "D3DX9_27.DLL!D3DXCreateMesh", w_D3DXCreateMesh },
++    { "D3DX9_27.DLL!D3DXFilterTexture", w_D3DXFilterTexture },
++    { "D3DX9_27.DLL!D3DXLoadSurfaceFromSurface", w_D3DXLoadSurfaceFromSurface },
++    { "D3DX9_27.DLL!D3DXCreateTextureFromFileInMemoryEx", w_D3DXCreateTextureFromFileInMemoryEx },
++    { "SHELL32.DLL!ShellExecuteA", w_ShellExecuteAUnavailable },
++    { "WS2_32.DLL!WSAStartup", w_WSAStartupOffline },
++    { "WS2_32.DLL!WSACleanup", w_WSACleanupOffline },
++    { "WS2_32.DLL!socket", w_socketOffline },
++    { "WS2_32.DLL!WSAGetLastError", w_WSAGetLastErrorOffline },
++    { "ADVAPI32.DLL!RegCreateKeyExA", w_RegCreateKeyExAReadOnly },
++    { "ADVAPI32.DLL!RegSetValueExA", w_RegSetValueExAReadOnly },
++#endif
+     { "D3D8.DLL!DebugSetMute", w_DebugSetMute },
+     { "D3D8.DLL!ValidateVertexShader", w_ValidateVertexShader },
+     { "D3D8.DLL!ValidatePixelShader", w_ValidatePixelShader },
+diff --git a/host/openal_offline.c b/host/openal_offline.c
+new file mode 100644
+index 0000000..dca4482
+--- /dev/null
++++ b/host/openal_offline.c
+@@ -0,0 +1,15 @@
++#ifdef RC_BRIAN_LARA
++#include "win32.h"
++
++/* OpenAL uses cdecl on 32-bit Windows. The caller removes arguments.
++   Report no playback device until an OpenAL mixer is available. */
++void w_alcIsExtensionPresent(CPU *c) { RET(0, 0); }
++void w_alcOpenDevice(CPU *c) { RET(0, 0); }
++void w_alcCreateContext(CPU *c) { RET(0, 0); }
++void w_alcGetError(CPU *c) { RET(0, 0xa001u); }
++void w_alcGetString(CPU *c) {
++    static uint32_t empty;
++    if (!empty) empty = heap_alloc(1, 1);
++    RET(0, empty);
++}
++#endif
+diff --git a/host/render_cmd.h b/host/render_cmd.h
+index 8662270..ae8e941 100644
+--- a/host/render_cmd.h
++++ b/host/render_cmd.h
+@@ -93,7 +93,7 @@ typedef struct { CmdHdr h; uint32_t id, w, h_; } CmdUploadSurf;
+    then sets *done (a host address) to 1. */
+ typedef struct { CmdHdr h; uint32_t id, w, h_, fmt, pitch, guest_mem; uint64_t done_ptr; } CmdReadback;
+ 
+-typedef struct { CmdHdr h; uint32_t frame, screenshot, drawn; } CmdPresent;   /* drawn: draws in the frame */
++typedef struct { CmdHdr h; uint32_t frame, screenshot, drawn, color_id; } CmdPresent;   /* drawn: draws in the frame */
+ 
+ /* executor entry points */
+ void gpu_exec(const CmdHdr *c);              /* native: run one command now */
+diff --git a/host/render_rec.c b/host/render_rec.c
+index d90c90a..4874404 100644
+--- a/host/render_rec.c
++++ b/host/render_rec.c
+@@ -468,6 +468,10 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
+                 st->rs[20], st->rs[15]);
+     }
+ 
++    int screen_space_shader = 0;
++#ifdef RC_BRIAN_LARA
++    screen_space_shader = sh && d->d3d9_vertex_shader && !d->d3d9_decl && (d->d3d9_fvf & 0xE) == 4;
++#endif
+     FvfLayout L;
+     fvf_layout(sh ? 0x2 /* XYZ: transformed by the shader */ : st->vs, &L);
+     const uint8_t *vb = NULL;
+@@ -513,7 +517,11 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
+     }
+ 
+     /* GPU vertex program: send the referenced vertex range of each stream as stored, plus rebased indices */
+-    RecVs *rv = sh && gpu_vs_on() ? rec_vs_program(sh) : NULL;
++    int gpu_vs = gpu_vs_on();
++#ifdef RC_BRIAN_LARA
++    if (d->d3d9_vertex_shader) gpu_vs = 0;   /* D3D9 inputs can change independently of the shader */
++#endif
++    RecVs *rv = sh && gpu_vs ? rec_vs_program(sh) : NULL;
+     if (rv && !rv->ok) rv = NULL;
+     const uint8_t *sdata[4] = { 0 };
+     uint32_t sstride[4] = { 0 }, lo = 0xFFFFFFFFu, hi = 0;
+@@ -560,6 +568,9 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
+     if (sh) {
+         VsStreams vss;
+         memset(&vss, 0, sizeof vss);
++#ifdef RC_BRIAN_LARA
++        if (d->d3d9_vertex_shader && !d->d3d9_decl) vss.fvf = d->d3d9_fvf;
++#endif
+         if (vertices_up) { vss.data[0] = vertices_up; vss.stride[0] = up_stride; }
+         else
+             for (int s = 0; s < 16; s++) {
+@@ -615,7 +626,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
+     u->vp[0] = (float)st->viewport.x; u->vp[1] = (float)st->viewport.y;
+     u->vp[2] = (float)(st->viewport.w ? st->viewport.w : g_tgt_lw);
+     u->vp[3] = (float)(st->viewport.h ? st->viewport.h : g_tgt_lh);
+-    u->flags[0] = sh ? 2 : L.pos_type == 0x4;
++    u->flags[0] = sh && !screen_space_shader ? 2 : screen_space_shader || L.pos_type == 0x4;
+     u->flags[1] = st->rs[15] ? st->rs[25] : 0;                 /* ALPHATESTENABLE ? ALPHAFUNC */
+     u->flags[2] = st->rs[29] != 0;                             /* SPECULARENABLE */
+     u->flags[3] = !sh && L.pos_type != 0x4 && st->rs[137] && !L.has_normal;  /* LIGHTING without normals: ambient */
+@@ -647,7 +658,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
+ 
+     PKey k = { st->rs[27] != 0, st->rs[19], st->rs[20], st->rs[171] ? st->rs[171] : 1, st->rs[7] != 0 && st->depth_stencil,
+                st->rs[14], st->rs[23], st->rs[22], st->rs[168] & 0xF, topo, st->ps };
+-    if (L.pos_type == 0x4) k.cull = 1;  /* keep 2D simple: no culling for pre-transformed vertices */
++    if (screen_space_shader || L.pos_type == 0x4) k.cull = 1;  /* keep 2D simple: no culling for pre-transformed vertices */
+     else if (k.cull == 2) k.cull = 3; else if (k.cull == 3) k.cull = 2;  /* D3D CW/CCW culls back/front with CW front */
+     if (st->rs[52] && st->depth_stencil) {   /* STENCILENABLE (the renderer's depth buffers all have stencil) */
+         k.sten = 1;
+@@ -700,6 +711,11 @@ static void rec_present_impl(Device *d) {
+     c->frame = d->frame;
+     c->screenshot = (uint32_t)want_screenshot(d->frame);
+     c->drawn = g_f_drawn;
++    c->color_id = 0;
++#ifdef RC_BRIAN_LARA
++    if (d->d3d9_vertex_shader && g_f_drawn && g_last_target.color_id)
++        c->color_id = g_last_target.color_id;
++#endif
+     cmd_end();
+     cmd_flush(1);
+     g_target_sent = 0;   /* the executor ends every frame on the back buffer */
+diff --git a/host/render_wgpu.c b/host/render_wgpu.c
+index 2e1d80d..8a4df5d 100644
+--- a/host/render_wgpu.c
++++ b/host/render_wgpu.c
+@@ -1252,9 +1252,73 @@ EMSCRIPTEN_KEEPALIVE
+ #endif
+ uint32_t rc_frames_drawn(void) { return g_frames_drawn; }
+ 
++static void blit_present_target(GSurf *source) {
++    static WGPURenderPipeline pipeline;
++    static WGPUBindGroupLayout layout;
++    if (!pipeline) {
++        WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
++        wgsl.code = sv(
++            "@group(0) @binding(0) var image: texture_2d<f32>;"
++            "struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };"
++            "@vertex fn vs(@builtin(vertex_index) i: u32) -> V {"
++            "  let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));"
++            "  return V(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);"
++            "}"
++            "@fragment fn fs(v: V) -> @location(0) vec4f {"
++            "  let size = vec2i(textureDimensions(image));"
++            "  let p = clamp(vec2i(v.uv * vec2f(size)), vec2i(0), size - 1);"
++            "  return vec4f(textureLoad(image, p, 0).rgb, 1.0);"
++            "}");
++        WGPUShaderModuleDescriptor shader_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
++        shader_desc.nextInChain = &wgsl.chain;
++        WGPUShaderModule shader = wgpuDeviceCreateShaderModule(g_dev, &shader_desc);
++        WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
++        color.format = g_surf_fmt;
++        WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
++        fragment.module = shader;
++        fragment.entryPoint = sv("fs");
++        fragment.targetCount = 1;
++        fragment.targets = &color;
++        WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
++        desc.vertex.module = shader;
++        desc.vertex.entryPoint = sv("vs");
++        desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
++        desc.fragment = &fragment;
++        pipeline = wgpuDeviceCreateRenderPipeline(g_dev, &desc);
++        layout = wgpuRenderPipelineGetBindGroupLayout(pipeline, 0);
++        wgpuShaderModuleRelease(shader);
++    }
++    end_pass();
++    if (!g_enc) g_enc = wgpuDeviceCreateCommandEncoder(g_dev, NULL);
++    WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
++    entry.textureView = source->view;
++    WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    group_desc.layout = layout;
++    group_desc.entryCount = 1;
++    group_desc.entries = &entry;
++    WGPUBindGroup group = wgpuDeviceCreateBindGroup(g_dev, &group_desc);
++
++    WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++    color.view = g_bb_view;
++    color.loadOp = WGPULoadOp_Clear;
++    color.storeOp = WGPUStoreOp_Store;
++    WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
++    pass_desc.colorAttachmentCount = 1;
++    pass_desc.colorAttachments = &color;
++    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(g_enc, &pass_desc);
++    wgpuRenderPassEncoderSetPipeline(pass, pipeline);
++    wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, NULL);
++    wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
++    wgpuRenderPassEncoderEnd(pass);
++    wgpuRenderPassEncoderRelease(pass);
++    wgpuBindGroupRelease(group);
++}
++
+ static void exec_present(const CmdPresent *c) {
+     if (c->drawn) g_frames_drawn++;
+     begin_frame();
++    GSurf *source = c->color_id ? obj_get(c->color_id) : NULL;
++    if (source) blit_present_target(source);
+     use_backbuffer();
+     if (!g_pass && !g_enc) begin_pass(1, 0, 1.f, 0);   /* nothing drawn: present black */
+     submit();
+diff --git a/host/user32.c b/host/user32.c
+index 0dcaa5d..3f0c788 100644
+--- a/host/user32.c
++++ b/host/user32.c
+@@ -78,7 +78,54 @@ W(GetMessageA) {
+     write_msg(ARG(0), &m);
+     RET(4, m.msg != 0x12 /* WM_QUIT */);
+ }
+-W(TranslateMessage) { RET(1, 0); }
++#ifdef RC_BRIAN_LARA
++/* The window host has no USER32 timer queue. Report timer creation failure. */
++W(SetTimer) { RET(4, 0); }
++W(KillTimer) { RET(2, 0); }
++/* Native menu resources are absent from the analysis image. */
++W(LoadMenuA) { RET(2, 0); }
++W(GetMenu) { RET(1, 0); }
++W(SetMenu) { RET(2, ARG(1) == 0); }
++W(DestroyMenu) { RET(1, 0); }
++W(GetFocus) {
++    static int activation_posted;
++    /* The guest can enter its menu loop without calling ShowWindow. Post activation
++       on the game thread when it first queries focus. */
++    if (on_game_thread() && g_window_created && !activation_posted) {
++        activation_posted = 1;
++        post_message(MAIN_HWND, 0x1c /* WM_ACTIVATEAPP */, 1, 0);
++    }
++    RET(0, g_window_created ? MAIN_HWND : 0);
++}
++W(ValidateRect) { RET(2, 1); }
++W(ClipCursor) { RET(1, 1); }
++W(GetWindowRect) {
++    uint32_t rect = ARG(1);
++    if (!rect) RET(2, 0);
++    W32(rect, 0); W32(rect + 4, 0);
++    W32(rect + 8, (uint32_t)g_screen_w); W32(rect + 12, (uint32_t)g_screen_h);
++    RET(2, 1);
++}
++#endif
++W(TranslateMessage) {
++#ifdef RC_BRIAN_LARA
++    uint32_t msg = ARG(0);
++    if (msg && R32(msg + 4) == 0x100 /* WM_KEYDOWN */) {
++        uint32_t key = R32(msg + 8), ch = 0;
++        if (key == 8 || key == 9 || key == 13 || key == 27 || key == 32 ||
++            (key >= '0' && key <= '9')) ch = key;
++        if (key >= 'A' && key <= 'Z') {
++            extern uint8_t g_keys[256];
++            ch = g_keys[0x10] ? key : key + ('a' - 'A');
++        }
++        if (ch) {
++            post_message(R32(msg), 0x102 /* WM_CHAR */, ch, R32(msg + 12));
++            RET(1, 1);
++        }
++    }
++#endif
++    RET(1, 0);
++}
+ W(DispatchMessageA) {
+     uint32_t p = ARG(0);
+     uint32_t r = send_to_wndproc(c, R32(p), R32(p + 4), R32(p + 8), R32(p + 12));
+@@ -126,6 +173,9 @@ W(ShowWindow) {
+         send_to_wndproc(c, MAIN_HWND, 0x18 /* WM_SHOWWINDOW */, 1, 0);
+         send_to_wndproc(c, MAIN_HWND, 0x06 /* WM_ACTIVATE */, 1, 0);
+         send_to_wndproc(c, MAIN_HWND, 0x07 /* WM_SETFOCUS */, 0, 0);
++#ifdef RC_BRIAN_LARA
++        post_message(MAIN_HWND, 0x1c /* WM_ACTIVATEAPP */, 1, 0);
++#endif
+     }
+     RET(2, 0);
+ }
+@@ -214,7 +264,12 @@ W(CallNextHookEx) { RET(4, 0); }
+ 
+ #define U(name) IMPORT("USER32.DLL", name)
+ static const ImportHandler list[] = {
+-    U(PeekMessageA), U(GetMessageA), U(TranslateMessage), U(DispatchMessageA), U(PostMessageA), U(SendMessageA),
++    U(PeekMessageA), U(GetMessageA), U(TranslateMessage),
++#ifdef RC_BRIAN_LARA
++    U(SetTimer), U(KillTimer), U(LoadMenuA), U(GetMenu), U(SetMenu), U(DestroyMenu),
++    U(GetFocus), U(ValidateRect), U(ClipCursor), U(GetWindowRect),
++#endif
++    U(DispatchMessageA), U(PostMessageA), U(SendMessageA),
+     U(SendNotifyMessageA), U(PostQuitMessage), U(DefWindowProcA), U(RegisterClassA), U(RegisterClassExA),
+     U(UnregisterClassA), U(CreateWindowExA), U(DestroyWindow), U(ShowWindow), U(UpdateWindow), U(MoveWindow),
+     U(SetWindowPos), U(SetWindowTextA), U(GetWindowLongA), U(FindWindowA), U(GetDesktopWindow),
+diff --git a/host/vshader.c b/host/vshader.c
+index cf3baf4..b3de335 100644
+--- a/host/vshader.c
++++ b/host/vshader.c
+@@ -84,6 +84,11 @@ static int parse_code(VsProgram *p, const uint32_t *t, uint32_t n) {
+         uint32_t tok = t[i++], op = tok & 0xFFFF;
+         if (tok == 0x0000FFFFu) break;
+         if (op == 0xFFFE) { i += (tok >> 16) & 0x7FFF; continue; }   /* comment */
++        if (op == 31) {                  /* D3D9 dcl semantic and input register */
++            if (n - i < 2) return 0;
++            i += 2;
++            continue;
++        }
+         if (op == 81) {                                             /* def c#, f, f, f, f */
+             uint32_t r = t[i] & 0x1FFF;
+             if (r < 96) { memcpy(p->defs[r], &t[i + 1], 16); p->has_def[r] = 1; }
+@@ -173,6 +178,42 @@ void vs_run(Shader *sh, const float consts[96][4], const VsStreams *st, uint32_t
+         const uint8_t *src = st->data[p->in[i].stream] + (size_t)index * st->stride[p->in[i].stream] + p->in[i].offset;
+         fetch(src, p->in[i].type, v[i]);
+     }
++#ifdef RC_BRIAN_LARA
++    if (st->fvf && st->data[0] && (st->fvf & 0xE) == 4) {
++        const uint8_t *vertex = st->data[0] + (size_t)index * st->stride[0];
++        for (uint32_t i = 1; i + 2 < sh->code_len && (sh->code[i] & 0xFFFF) == 31; i += 3) {
++            uint32_t semantic = sh->code[i + 1], reg = sh->code[i + 2] & 0x7FF;
++            if (reg >= 16) continue;
++            uint32_t offset = 0, type = 3;
++            switch (semantic & 31) {
++            case 0: break;                 /* POSITION */
++            case 10:                       /* COLOR0 or COLOR1 */
++                if ((semantic >> 16) & 15) {
++                    if (!(st->fvf & 0x80)) continue;
++                    offset = 16 + ((st->fvf & 0x40) ? 4 : 0);
++                } else {
++                    if (!(st->fvf & 0x40)) continue;
++                    offset = 16;
++                }
++                type = 4;
++                break;
++            case 5: {                      /* TEXCOORD */
++                uint32_t coord = (semantic >> 16) & 15;
++                if (coord >= 8 || coord >= ((st->fvf >> 8) & 15)) continue;
++                static const uint8_t types[4] = {1, 2, 3, 0};
++                offset = 16 + ((st->fvf & 0x40) ? 4 : 0) + ((st->fvf & 0x80) ? 4 : 0);
++                for (uint32_t j = 0; j < coord; j++)
++                    offset += 4 * (types[(st->fvf >> (16 + 2 * j)) & 3] + 1);
++                type = types[(st->fvf >> (16 + 2 * coord)) & 3];
++                break;
++            }
++            default: continue;
++            }
++            uint32_t size = type == 4 ? 4 : 4 * (type + 1);
++            if (offset + size <= st->stride[0]) fetch(vertex + offset, type, v[reg]);
++        }
++    }
++#endif
+     if (p->fixed_function) {
+         /* declaration-only shader: D3D's fixed register mapping (v0 position, v5/v6 colors, v7+ texcoords) */
+         const float *m = st->ff_mvp;
+diff --git a/host/vshader.h b/host/vshader.h
+index 26b1fa6..f196f38 100644
+--- a/host/vshader.h
++++ b/host/vshader.h
+@@ -7,6 +7,9 @@
+ typedef struct {
+     const uint8_t *data[16];   /* per stream: host pointer to vertex 0 */
+     uint32_t stride[16];
++#ifdef RC_BRIAN_LARA
++    uint32_t fvf;             /* D3D9 vertex format when supplied by SetFVF */
++#endif
+     const float *ff_mvp;       /* world*view*projection, for declaration-only (fixed-function) shaders */
+ } VsStreams;
+ 
+diff --git a/runtime/cpu.h b/runtime/cpu.h
+index c5ae7ef..0538946 100644
+--- a/runtime/cpu.h
++++ b/runtime/cpu.h
+@@ -313,6 +313,8 @@ void guest_preempt(CPU *c);
+ /* ------------------------------------------------------------------ dispatch */
+ 
+ typedef void (*GuestFn)(CPU *);
++void call_preserving_abi(CPU *c, uint32_t target, uint32_t argument_bytes);
++void call_preserving_nonvolatile(CPU *c, uint32_t target);
+ void call_indirect(CPU *c, uint32_t target);           /* call through a guest function pointer */
+ void jump_indirect(CPU *c, uint32_t target, uint32_t from); /* unresolved indirect jump */
+ void guest_trap(CPU *c, uint32_t addr, const char *why) __attribute__((noreturn));
+diff --git a/runtime/interp.c b/runtime/interp.c
+index 90cb06d..62fa407 100644
+--- a/runtime/interp.c
++++ b/runtime/interp.c
+@@ -26,6 +26,12 @@ void dyncode_register(uint32_t addr, uint32_t len) {
+ }
+ 
+ int dyncode_contains(uint32_t addr) {
++#ifdef RC_BRIAN_LARA
++    if (addr >= 0x01e80000u && addr < 0x01ea0000u && addr < g_image_hi) return 1;
++    if (addr == 0x020109d8u) return addr + 7 <= g_image_hi;
++    if (addr >= 0x02011000u && addr < 0x02012000u && addr < g_image_hi) return 1;
++    if (addr >= 0x00cc7000u && addr < 0x01615000u && addr < g_image_hi) return 1;
++#endif
+     if (addr < g_image_hi) return 0;  /* never the image itself (or below it) */
+     int n = __atomic_load_n(&g_nregions, __ATOMIC_ACQUIRE);
+     for (int i = 0; i < n; i++)
+@@ -146,13 +152,37 @@ static uint32_t shift32(CPU *c, int op, uint32_t a, unsigned n, uint32_t eip) {
+ void interp_call(CPU *c, uint32_t eip) {
+     const uint32_t esp0 = c->esp;
+     for (;;) {
++        PREEMPT_POLL(c);
+         uint32_t start = eip;
+         uint8_t op = R8(eip++);
+         ModRM m;
++        if (op == 0xf0) {
++            uint8_t locked = R8(eip + 1);
++            if (R8(eip) != 0x0f || (locked != 0xb1 && locked != 0xc1)) {
++                bad(c, start, "unsupported lock prefix");
++                return;
++            }
++            eip = decode_modrm(c, eip + 2, &m);
++            if (m.is_reg) {
++                bad(c, start, "invalid locked compare-exchange");
++                return;
++            }
++            guest_lock();
++            uint32_t old = rd32(c, &m);
++            if (locked == 0xb1) {
++                sub32(c, c->eax, old);
++                if (c->zf) wr32(c, &m, *REG(c, m.reg)); else c->eax = old;
++            } else {
++                wr32(c, &m, add32(c, old, *REG(c, m.reg)));
++                *REG(c, m.reg) = old;
++            }
++            guest_unlock();
++            continue;
++        }
+         if (op < 0x40 && (op & 7) < 6) {  /* add/or/adc/sbb/and/sub/xor/cmp */
+             int alu = op >> 3;
+             switch (op & 7) {
+-            case 0: eip = decode_modrm(c, eip, &m); wr8(c, &m, alu8(c, alu, rd8(c, &m), reg8(c, m.reg))); break;
++            case 0: eip = decode_modrm(c, eip, &m); { uint8_t r = alu8(c, alu, rd8(c, &m), reg8(c, m.reg)); if (alu != 7) wr8(c, &m, r); } break;
+             case 1: eip = decode_modrm(c, eip, &m); { uint32_t r = alu32(c, alu, rd32(c, &m), *REG(c, m.reg)); if (alu != 7) wr32(c, &m, r); } break;
+             case 2: eip = decode_modrm(c, eip, &m); setreg8(c, m.reg, alu8(c, alu, reg8(c, m.reg), rd8(c, &m))); break;
+             case 3: eip = decode_modrm(c, eip, &m); *REG(c, m.reg) = alu32(c, alu, *REG(c, m.reg), rd32(c, &m)); break;
+@@ -178,6 +208,15 @@ void interp_call(CPU *c, uint32_t eip) {
+             if (op2 >= 0x80 && op2 < 0x90) {
+                 uint32_t d = R32(eip); eip += 4;
+                 if (cond(c, op2 & 15)) eip += d;
++            } else if (op2 == 0xa2) {
++                cpuid(c);
++            } else if (op2 == 0x31) {
++                rdtsc(c);
++            } else if (op2 == 0xbc || op2 == 0xbd) {
++                eip = decode_modrm(c, eip, &m);
++                uint32_t value = rd32(c, &m);
++                c->zf = value == 0;
++                if (value) *REG(c, m.reg) = op2 == 0xbc ? __builtin_ctz(value) : 31 - __builtin_clz(value);
+             } else if (op2 == 0xaf) {
+                 eip = decode_modrm(c, eip, &m);
+                 *REG(c, m.reg) = imul_flags(c, (int32_t)*REG(c, m.reg), (int32_t)rd32(c, &m));
+@@ -192,6 +231,21 @@ void interp_call(CPU *c, uint32_t eip) {
+             } else bad(c, start, "unsupported 0f opcode");
+             break;
+         }
++        case 0x64: {
++            uint8_t next = R8(eip++);
++            uint32_t address;
++            if (next == 0xa1 || next == 0xa3) {
++                address = c->fs_base + R32(eip);
++                eip += 4;
++                if (next == 0xa1) c->eax = R32(address); else W32(address, c->eax);
++            } else if (next == 0x8b || next == 0x89) {
++                eip = decode_modrm(c, eip, &m);
++                if (!m.is_reg) m.addr += c->fs_base;
++                if (next == 0x8b) *REG(c, m.reg) = rd32(c, &m);
++                else wr32(c, &m, *REG(c, m.reg));
++            } else bad(c, start, "unsupported fs override");
++            break;
++        }
+         case 0x68: PUSH32(c, R32(eip)); eip += 4; break;
+         case 0x6a: PUSH32(c, (uint32_t)(int32_t)(int8_t)R8(eip)); eip += 1; break;
+         case 0x69: case 0x6b: {
+@@ -212,12 +266,59 @@ void interp_call(CPU *c, uint32_t eip) {
+         }
+         case 0x84: eip = decode_modrm(c, eip, &m); logic8(c, rd8(c, &m) & reg8(c, m.reg)); break;
+         case 0x85: eip = decode_modrm(c, eip, &m); logic32(c, rd32(c, &m) & *REG(c, m.reg)); break;
++        case 0x87: {
++            eip = decode_modrm(c, eip, &m);
++            if (!m.is_reg) guest_lock();
++            uint32_t old = rd32(c, &m);
++            wr32(c, &m, *REG(c, m.reg));
++            *REG(c, m.reg) = old;
++            if (!m.is_reg) guest_unlock();
++            break;
++        }
+         case 0x88: eip = decode_modrm(c, eip, &m); wr8(c, &m, reg8(c, m.reg)); break;
+         case 0x89: eip = decode_modrm(c, eip, &m); wr32(c, &m, *REG(c, m.reg)); break;
+         case 0x8a: eip = decode_modrm(c, eip, &m); setreg8(c, m.reg, rd8(c, &m)); break;
+         case 0x8b: eip = decode_modrm(c, eip, &m); *REG(c, m.reg) = rd32(c, &m); break;
+         case 0x8d: eip = decode_modrm(c, eip, &m); if (m.is_reg) bad(c, start, "lea with register"); *REG(c, m.reg) = m.addr; break;
++        case 0x66: {
++            uint8_t op16 = R8(eip++);
++            eip = decode_modrm(c, eip, &m);
++            uint16_t reg = (uint16_t)*REG(c, m.reg);
++            uint16_t rm = m.is_reg ? (uint16_t)*REG(c, m.rm) : R16(m.addr);
++            uint16_t value;
++            if (op16 == 0x8b || op16 == 0x33 || op16 == 0x03 || op16 == 0x2b) {
++                uint16_t result = rm;
++                if (op16 == 0x33) result = logic16(c, reg ^ rm);
++                else if (op16 == 0x03) result = add16(c, reg, rm);
++                else if (op16 == 0x2b) result = sub16(c, reg, rm);
++                *REG(c, m.reg) = (*REG(c, m.reg) & 0xffff0000u) | result;
++                break;
++            }
++            if (op16 == 0x89) value = reg;
++            else if (op16 == 0x01) value = add16(c, rm, reg);
++            else if (op16 == 0x09) value = logic16(c, rm | reg);
++            else if (op16 == 0x21) value = logic16(c, rm & reg);
++            else if (op16 == 0x31) value = logic16(c, rm ^ reg);
++            else if (op16 == 0x29) value = sub16(c, rm, reg);
++            else if (op16 == 0xd3 && m.reg == 1) value = ror16(c, rm, c->ecx & 31);
++            else if (op16 == 0xd3 && m.reg == 0) value = rol16(c, rm, c->ecx & 31);
++            else { bad(c, start, "unsupported 16-bit opcode"); break; }
++            if (m.is_reg) *REG(c, m.rm) = (*REG(c, m.rm) & 0xffff0000u) | value;
++            else W16(m.addr, value);
++            break;
++        }
++        case 0x8f: {
++            uint32_t value = POP32(c);
++            eip = decode_modrm(c, eip, &m);
++            if (m.reg) bad(c, start, "unsupported 8f group op");
++            wr32(c, &m, value);
++            break;
++        }
+         case 0x90: break;
++        case 0x9c:
++            PUSH32(c, c->cf | (PF(c) << 2) | (c->zf << 6) | (c->sf << 7) |
++                      (c->df << 10) | (c->of << 11) | ((uint32_t)c->idf << 21) | 0x202u);
++            break;
+         case 0x99: c->edx = (int32_t)c->eax < 0 ? 0xffffffffu : 0; break;
+         case 0xc1: case 0xd1: case 0xd3: {
+             eip = decode_modrm(c, eip, &m);
+@@ -229,8 +330,29 @@ void interp_call(CPU *c, uint32_t eip) {
+         case 0xc7: eip = decode_modrm(c, eip, &m); wr32(c, &m, R32(eip)); eip += 4; break;
+         case 0xc2: case 0xc3: {
+             uint32_t ret = POP32(c);
++#ifdef RC_BRIAN_LARA
++            const char *legacy = NULL;
++            if (start == 0x0201185cu && ret == 0x7c802520u) legacy = "KERNEL32.DLL!WaitForSingleObject";
++            if (start == 0x020112d6u && ret == 0x7c8024a7u) legacy = "KERNEL32.DLL!ReleaseMutex";
++            /* Windows XP forwards GetLastError to ntdll!RtlGetLastWin32Error. */
++            if (start == 0x020109deu && ret == 0x7c910331u) legacy = "KERNEL32.DLL!GetLastError";
++            if (legacy) {
++                GuestFn handler = find_import_handler(legacy);
++                uint32_t resume = R32(c->esp);
++                handler(c);
++                /* A callee can restore the caller's stack before calling an import.
++                 * Resume only within this interpreter frame. */
++                if (c->esp <= esp0 && dyncode_contains(resume)) { eip = resume; break; }
++                return;
++            }
++#endif
+             if (op == 0xc2) { c->esp += R16(eip); }
+-            if (c->esp > esp0) return;   /* the frame we were called with */
++            if (c->esp > esp0) {
++#ifdef RC_BRIAN_LARA
++                if (dyncode_contains(ret)) { eip = ret; break; }
++#endif
++                return;
++            }
+             eip = ret;
+             if (!dyncode_contains(eip)) bad(c, start, "internal return to non-dynamic code");
+             break;
+@@ -243,8 +365,68 @@ void interp_call(CPU *c, uint32_t eip) {
+             else call_indirect(c, target);                 /* native code pops the return address */
+             break;
+         }
+-        case 0xe9: eip = eip + 4 + R32(eip); if (!dyncode_contains(eip)) bad(c, start, "jmp out of dynamic code"); break;
++        case 0xe9:
++            eip = eip + 4 + R32(eip);
++            if (!dyncode_contains(eip)) {
++#ifdef RC_BRIAN_LARA
++                jump_indirect(c, eip, start); return;
++#else
++                bad(c, start, "jmp out of dynamic code");
++#endif
++            }
++            break;
+         case 0xeb: eip = eip + 1 + (uint32_t)(int32_t)(int8_t)R8(eip); break;
++        case 0xf3: {
++            uint8_t string_op = R8(eip++);
++            if (string_op != 0xa4 && string_op != 0xa5 &&
++                string_op != 0xaa && string_op != 0xab) {
++                bad(c, start, "unsupported repeat opcode");
++                break;
++            }
++            int move = string_op == 0xa4 || string_op == 0xa5;
++            uint32_t width = string_op & 1 ? 4u : 1u;
++            uint32_t step = c->df ? 0u - width : width;
++            while (c->ecx) {
++                uint32_t value = c->eax;
++                if (move) {
++                    value = width == 4 ? R32(c->esi) : R8(c->esi);
++                    c->esi += step;
++                }
++                if (width == 4) W32(c->edi, value); else W8(c->edi, value);
++                c->edi += step;
++                c->ecx--;
++            }
++            break;
++        }
++        case 0xf7: {
++            eip = decode_modrm(c, eip, &m);
++            uint32_t value = rd32(c, &m);
++            if (m.reg == 0) { logic32(c, value & R32(eip)); eip += 4; }
++            else if (m.reg == 2) wr32(c, &m, ~value);
++            else if (m.reg == 3) wr32(c, &m, sub32(c, 0, value));
++            else if (m.reg == 4 || m.reg == 5) {
++                uint64_t product = m.reg == 4 ? (uint64_t)c->eax * value
++                    : (uint64_t)((int64_t)(int32_t)c->eax * (int32_t)value);
++                c->eax = (uint32_t)product;
++                c->edx = (uint32_t)(product >> 32);
++                c->cf = c->of = m.reg == 4 ? c->edx != 0
++                    : (int64_t)product != (int32_t)c->eax;
++            } else if (m.reg == 6) {
++                uint64_t numerator = ((uint64_t)c->edx << 32) | c->eax;
++                if (!value || numerator / value > UINT32_MAX) bad(c, start, "division error");
++                else { c->eax = numerator / value; c->edx = numerator % value; }
++            } else if (m.reg == 7) {
++                int64_t numerator = (int64_t)(((uint64_t)c->edx << 32) | c->eax);
++                int32_t divisor = (int32_t)value;
++                if (!divisor || (numerator == INT64_MIN && divisor == -1)) bad(c, start, "division error");
++                else {
++                    int64_t quotient = numerator / divisor;
++                    if (quotient < INT32_MIN || quotient > INT32_MAX) bad(c, start, "division error");
++                    else { c->eax = (uint32_t)quotient; c->edx = (uint32_t)(numerator % divisor); }
++                }
++            } else bad(c, start, "unsupported f7 group op");
++            break;
++        }
+         case 0xff: {
+             eip = decode_modrm(c, eip, &m);
+             switch (m.reg) {
+@@ -257,6 +439,12 @@ void interp_call(CPU *c, uint32_t eip) {
+                 else call_indirect(c, target);
+                 break;
+             }
++            case 4: {
++                uint32_t target = rd32(c, &m);
++                if (dyncode_contains(target)) eip = target;
++                else { jump_indirect(c, target, start); return; }
++                break;
++            }
+             case 6: PUSH32(c, rd32(c, &m)); break;
+             default: bad(c, start, "unsupported ff group op");
+             }
+diff --git a/runtime/runtime.c b/runtime/runtime.c
+index 7069655..5536001 100644
+--- a/runtime/runtime.c
++++ b/runtime/runtime.c
+@@ -90,13 +90,32 @@ void call_indirect(CPU *c, uint32_t target) {
+     fn(c);
+ }
+ 
++void call_preserving_nonvolatile(CPU *c, uint32_t target) {
++    uint32_t ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi;
++    call_indirect(c, target);
++    c->ebx = ebx;
++    c->ebp = ebp;
++    c->esi = esi;
++    c->edi = edi;
++}
++
++void call_preserving_abi(CPU *c, uint32_t target, uint32_t argument_bytes) {
++    uint32_t caller_esp = c->esp + 4 + argument_bytes;
++    call_preserving_nonvolatile(c, target);
++    c->esp = caller_esp;
++}
++
+ void jump_indirect(CPU *c, uint32_t target, uint32_t from) {
+     /* An indirect jump that isn't a known switch case: treat as a tail call. */
+     GuestFn fn = lookup_function(target);
++#ifdef RC_BRIAN_LARA
++    if (!fn && dyncode_contains(target)) { interp_call(c, target); return; }
++#endif
+     if (!fn) {
+         fprintf(stderr, "indirect jump from %08x\n", from);
+         guest_trap(c, target, "indirect jump to unknown target");
+     }
++    if (target >= IMPORT_BASE) { call_indirect(c, target); return; }
+     fn(c);
+ }
+ 
+@@ -292,6 +311,18 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 |
+ uint32_t g_image_lo, g_image_hi;
+ uint32_t g_state_lo, g_state_hi;
+ 
++#ifdef RC_BRIAN_LARA
++#define BRIAN_DISPATCH_PAGE 0x00cc6000u
++static uint8_t brian_dispatch_page[4096];
++static int brian_dispatch_page_loaded;
++
++void brian_restore_match_dispatch(CPU *c) {
++    (void)c;
++    if (brian_dispatch_page_loaded)
++        memcpy(HP(BRIAN_DISPATCH_PAGE), brian_dispatch_page, sizeof brian_dispatch_page);
++}
++#endif
++
+ int load_image(const char *path, LoadedImage *out) {
+     FILE *f = fopen(path, "rb");
+     if (!f) { perror(path); return -1; }
+@@ -345,10 +376,17 @@ int load_image(const char *path, LoadedImage *out) {
+             g_nimports++;
+         }
+     }
++    uint32_t image_size = rd32(opt + 56);
+     free(file);
+     out->image_base = image_base;
+     g_image_lo = image_base;
+-    g_image_hi = image_base + rd32(opt + 56);   /* SizeOfImage */
++    g_image_hi = image_base + image_size;
++#ifdef RC_BRIAN_LARA
++    brian_dispatch_page_loaded = g_image_lo <= BRIAN_DISPATCH_PAGE &&
++        g_image_hi >= BRIAN_DISPATCH_PAGE + sizeof brian_dispatch_page;
++    if (brian_dispatch_page_loaded)
++        memcpy(brian_dispatch_page, HP(BRIAN_DISPATCH_PAGE), sizeof brian_dispatch_page);
++#endif
+     out->entry = image_base + entry;
+     out->num_imports = g_nimports;
+     return 0;
+diff --git a/runtime/runtime.h b/runtime/runtime.h
+index 147afad..243204f 100644
+--- a/runtime/runtime.h
++++ b/runtime/runtime.h
+@@ -18,7 +18,12 @@ extern char g_trap_msg[256];
+    memory with everything else, so the heap and VirtualAlloc ranges are compacted: the game peaks at
+    ~125 MB of heap and ~580 MB of virtual allocations (mostly mapped archives, of which only what the game reads becomes
+    resident: host/core.c, lazy file views). */
+-#ifdef __EMSCRIPTEN__
++#if defined(__EMSCRIPTEN__) && defined(RC_BRIAN_LARA)
++#define GUEST_SPACE            0x50000000ull
++#define GUEST_HEAP_HI          0x30000000u
++#define GUEST_VALLOC_LO        0x30000000u
++#define GUEST_VALLOC_HI        0x50000000u
++#elif defined(__EMSCRIPTEN__)
+ #define GUEST_SPACE            0x50000000ull
+ #define GUEST_HEAP_HI          0x20000000u
+ #define GUEST_VALLOC_LO        0x20000000u
+diff --git a/translator/x86toc.py b/translator/x86toc.py
+index e605607..67efa1a 100644
+--- a/translator/x86toc.py
++++ b/translator/x86toc.py
+@@ -8,6 +8,7 @@ guest stack layout is exact.
+ Usage:
+   x86toc.py <exe> <functions.json> <outdir> [--roots 0x67a97a,0x67aa76 | --all] [--per-file N]
+ """
++from pathlib import Path
+ import argparse
+ import hashlib
+ import json
+@@ -80,7 +81,7 @@ _X87_REWRITES = [
+     (re.compile(r"\bC->fpu_cw\b"), "c->fpu_cw"),
+ ]
+ # calls that see the whole CPU: write back before them; after an ordinary call, reload everything
+-_SYNC_CALL = re.compile(r"\b(f_[0-9a-f]{8}|call_indirect|jump_indirect|guest_trap|cpuid|rdtsc|trace_insn)"
++_SYNC_CALL = re.compile(r"\b(f_[0-9a-f]{8}|call_preserving_abi|call_preserving_nonvolatile|call_indirect|jump_indirect|guest_trap|cpuid|rdtsc|trace_insn)"
+                         r"\(c\b[^;]*\);(\s*return;)?")
+ _RETURN = re.compile(r"\breturn;")
+ _WRITES = [   # (pattern, bits, or a function of the match giving the bits)
+@@ -317,6 +318,13 @@ class FunctionTranslator:
+     def call_stmt(self, ins, target_expr, direct_target=None):
+         ret = ins.address + ins.size
+         if direct_target is not None:
++            if direct_target == ret:
++                return f"PUSH32(c, 0x{ret:08x}u);"
++            if ins.address in self.p.preserve_abi:
++                stack_bytes = self.p.preserve_abi[ins.address]
++                return f"PUSH32(c, 0x{ret:08x}u); call_preserving_abi(c, 0x{direct_target:08x}u, {stack_bytes}u);"
++            if ins.address in self.p.preserve_nonvolatile:
++                return f"PUSH32(c, 0x{ret:08x}u); call_preserving_nonvolatile(c, 0x{direct_target:08x}u);"
+             if direct_target in self.p.entries:
+                 return f"PUSH32(c, 0x{ret:08x}u); f_{direct_target:08x}(c);"
+             return f"PUSH32(c, 0x{ret:08x}u); call_indirect(c, 0x{direct_target:08x}u);"
+@@ -411,6 +419,11 @@ class FunctionTranslator:
+         if self.entry in self.p.entry_hooks:
+             lines.append(f"    {self.p.entry_hooks[self.entry]}(c);")
+         lines.append(f"    {cache.load()}")
++        if insns and insns[0].address != self.entry:
++            # A shared epilogue can precede this function's entry in the image.
++            # Cached registers must be loaded before entering the recovered body.
++            self.labels.add(self.entry)
++            lines.append(f"    goto L_{self.entry:08x};")
+         for (ins, _), stmt in zip(body, texts):
+             if ins is not None:
+                 if ins.address in self.labels:
+@@ -1208,6 +1221,13 @@ class Program:
+         self.img = self.apply_patches(bytearray(pe.get_memory_mapped_image()), patches)
+         d = json.load(open(functions_json))
+         self.entry_hooks = self.load_entry_hooks(patches)
++        self.preserve_nonvolatile = set()
++        self.preserve_abi = {}
++        if patches and os.path.exists(patches):
++            profile = json.loads(Path(patches).read_text())
++            items = profile.get("preserve_nonvolatile_calls", [])
++            self.preserve_nonvolatile = {int(item, 16) for item in items}
++            self.preserve_abi = {int(addr, 16): size for addr, size in profile.get("preserve_abi_calls", {}).items()}
+         self.functions = {f["entry"]: f for f in d["functions"] if f["ranges"]}
+         self.entries = set(self.functions)
+         self.ghidra_entries = set(self.entries)  # real function starts; only these bound decoding
+@@ -1216,6 +1236,14 @@ class Program:
+         self.md.detail = True
+         self.trace = False
+         self.add_pointer_entries(pe)
++        for target in d.get("extra_entries", []):
++            if target in self.entries:
++                continue
++            self.entries.add(target)
++            self.functions[target] = {
++                "entry": target, "name": f"BRANCH_{target:08x}",
++                "ranges": [[target, target + 1]],
++            }
+ 
+     def apply_patches(self, img, path):
+         """Byte patches to the game's code (--patches, e.g. profiles/cricket07.patches.json): fixes for bugs in the original game. Each entry
+@@ -1299,6 +1327,8 @@ class Program:
+ 
+         cands = {v for v in imms if accept(v)} | cross
+         for name in (".rdata", ".data"):
++            if name not in secs:
++                continue
+             a, b = secs[name]
+             for va in range(a, b - 3, 4):
+                 v = int.from_bytes(self.img[va - self.base:va - self.base + 4], "little")
+@@ -1311,7 +1341,7 @@ class Program:
+         # skipping int3/nop padding and any switch-table dwords) become functions of their own.
+         gaps = 0
+         prev_end = tlo
+-        for a, b in spans + [(thi, thi)]:
++        for a, b in [(a, min(b, thi)) for a, b in spans if tlo <= a < thi] + [(thi, thi)]:
+             if a > prev_end:
+                 g = prev_end
+                 while g < a and self.img[g - self.base] in (0xCC, 0x90):
+@@ -1352,9 +1382,12 @@ class Program:
+         for f in list(self.functions.values()):
+             for a, b in f["ranges"]:
+                 for ins in md.disasm(self.code(a, b), a):
+-                    if ins.mnemonic == "call" and ins.operands and ins.operands[0].type == CS_OP_IMM:
++                    if (ins.mnemonic in ("call", "jmp", "jecxz", "jcxz", "loop")
++                            or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in COND)) \
++                            and ins.operands and ins.operands[0].type == CS_OP_IMM:
+                         t = ins.operands[0].imm & 0xffffffff
+-                        if tlo <= t < thi and t not in self.entries and t not in seen:
++                        if (tlo <= t < thi and t not in self.entries and t not in seen
++                                and (ins.mnemonic == "call" or not any(lo <= t < hi for lo, hi in f["ranges"]))):
+                             cands.add(t); seen.add(t); todo.append(t)
+         while todo:
+             e = todo.pop()

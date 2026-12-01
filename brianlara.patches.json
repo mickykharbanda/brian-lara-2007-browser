@@ -1,0 +1,82 @@
+{
+  "patches": [
+    {
+      "addr": "0x0045cf4b",
+      "old": "e880e90e00",
+      "new": "9090909090",
+      "why": "Skip the optional startup movie while the host lacks the DirectDraw multimedia COM class."
+    },
+    {
+      "addr": "0x00423e00",
+      "old": "0f8252680100",
+      "new": "0f8218ffffff",
+      "why": "Resume the HSD object cleanup loop at its per-object initialization block and preserve the function epilogue."
+    },
+    {
+      "addr": "0x0054b888",
+      "old": "e84329edff",
+      "new": "9090909090",
+      "why": "Skip the optional title-screen video while DirectDraw movie playback is unavailable. Preserve argument cleanup."
+    },
+    {
+      "addr": "0x00537c00",
+      "old": "e99d8a9801",
+      "new": "c390909090",
+      "why": "Use the host implementation of the effect list insertion routine."
+    },
+    {
+      "addr": "0x0045ed80",
+      "old": "8b4424045051e813011d0083c408c20400",
+      "new": "c204009090909090909090909090909090",
+      "why": "Preserve the menu loader caller stack and callee-saved registers across the recovered callback."
+    },
+    {
+      "addr": "0x00448a07",
+      "old": "e9167ea701",
+      "new": "c390909090",
+      "why": "Return from the CRT stack-cookie epilogue after working-directory lookup. The original cookie checker enters unavailable packed code."
+    },
+    {
+      "addr": "0x005cffe4",
+      "old": "e9c9088f01",
+      "new": "c204009090",
+      "why": "Return an unavailable effect category; both callers already skip categories outside the supported range."
+    },
+    {
+      "addr": "0x00435a17",
+      "old": "e96eaca801",
+      "new": "c204009090",
+      "why": "Supply the selected test pitch archive when the original path formatter is unavailable."
+    }
+  ],
+  "entry_hooks": [
+    {
+      "addr": "0x004454e0",
+      "call": "brian_restore_match_dispatch"
+    },
+    {
+      "addr": "0x00537c00",
+      "call": "brian_insert_effect"
+    },
+    {
+      "addr": "0x0045ed80",
+      "call": "brian_menu_archive_callback"
+    },
+    {
+      "addr": "0x005cffe4",
+      "call": "brian_unavailable_effect_category"
+    },
+    {
+      "addr": "0x00435a17",
+      "call": "brian_match_pitch_path"
+    }
+  ],
+  "preserve_abi_calls": {
+    "0x004084ef": 4,
+    "0x00405fb0": 4
+  },
+  "preserve_nonvolatile_calls": [
+    "0x549b7c",
+    "0x549f7c"
+  ]
+}
